@@ -11,6 +11,14 @@ class Settings(BaseSettings):
     environment: str = "development"
     chroma_path: str = "./.data/chroma"
     chroma_collection: str = "arbor_evidence"
+    mongodb_uri: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("ARBOR_MONGODB_URI", "MONGODB_URI"),
+    )
+    mongodb_database: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("ARBOR_MONGODB_DATABASE", "MONGODB_DATABASE"),
+    )
     embedding_base_url: str = Field(
         default="https://api.openai.com/v1",
         validation_alias=AliasChoices("ARBOR_EMBEDDING_BASE_URL", "EMBEDDING_BASE_URL"),
