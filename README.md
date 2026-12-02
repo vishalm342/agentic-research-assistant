@@ -1,4 +1,4 @@
-# Agentic Research Assistant
+# Arbor - Agentic Research Assistant
 
 > **Status:** Planning / early development  
 > **Challenge:** Wissen Technologies — GenAI Engineer Internship, R2 Demo Round  
@@ -192,13 +192,33 @@ This section must be updated as work is completed.
 - [ ] Architecture document, README, and demo walkthrough complete.
 - [ ] Final local/deployed run verified and demo recorded.
 
-## 11. Repository development
+## 11. Verified initial backend setup
+
+The backend foundation is implemented in `backend/` and is compatible with
+Python 3.12. It currently provides the FastAPI application and `/health`
+endpoint; the research workflow and integrations remain planned.
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r backend/requirements-dev.txt
+uvicorn app.main:app --app-dir backend --reload
+```
+
+Verify the running service at `http://127.0.0.1:8000/health`, or run the test
+suite from the repository root:
+
+```bash
+pytest
+```
+
+## 12. Repository development
 
 See [`PLAN.md`](./PLAN.md) for the implementation sequence, acceptance criteria, and research-build-test loop.
 
 Once the first runnable vertical slice is committed, replace this section with verified setup instructions, required environment variables, migration/setup commands, test commands, and run commands. Never publish API keys or real credentials.
 
-## 12. Deliverables
+## 13. Deliverables
 
 1. Working local or deployed application.
 2. GitHub repository with reproducible setup instructions.
