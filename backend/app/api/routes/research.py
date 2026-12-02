@@ -1,14 +1,20 @@
 """First real research API endpoint."""
 
-import os
+import asyncio
 from datetime import datetime, timezone
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query
 
-from app.contracts import Citation, KnowledgeNode, ResearchRequest, ResearchResult
+from app.contracts import (
+    BranchExpansionRequest,
+    Citation,
+    KnowledgeNode,
+    ResearchRequest,
+    ResearchResult,
+)
 from app.core.config import settings
-from app.persistence.models import ResearchSession
+from app.persistence.models import BranchExpansionResponse, ResearchSession
 from app.persistence.repository import PersistenceError
 from app.persistence.runtime import get_repository
 from app.retrieval.chroma import ChromaEvidenceIndex, EvidenceIndexError
@@ -18,6 +24,7 @@ from app.retrieval.embeddings import (
 )
 from app.retrieval.providers import DuckDuckGoProvider, TavilyProvider
 from app.retrieval.service import RetrievalService
+from app.services.branch_expansion import BranchExpansionError, expand_branch
 from app.services.model import ConfigurationError, OpenAICompatibleModel
 from app.workflow.graph import run_workflow
 
@@ -31,9 +38,17 @@ def _tree_citations(node: KnowledgeNode) -> list[Citation]:
     return citations
 
 
+def _research_model() -> OpenAICompatibleModel:
+    return OpenAICompatibleModel(
+        base_url=settings.llm_base_url,
+        model=settings.llm_model,
+        api_key=settings.llm_api_key,
+    )
+
+
 @router.post("/research", response_model=ResearchResult)
 async def research(request: ResearchRequest) -> ResearchResult:
-    if not os.getenv("ARBOR_LLM_MODEL") or not os.getenv("ARBOR_LLM_API_KEY"):
+    if not settings.llm_model or not settings.llm_api_key:
         raise HTTPException(status_code=503, detail="Research model is not configured")
     repository = get_repository()
     session = ResearchSession(
@@ -49,16 +64,21 @@ async def research(request: ResearchRequest) -> ResearchResult:
             status_code=503, detail="Research session persistence is unavailable"
         ) from exc
     try:
-        state = run_workflow(
+        # The graph makes blocking network calls (search, LLM, embeddings,
+        # Chroma); run it off the event loop so other requests stay responsive.
+        state = await asyncio.to_thread(
+            run_workflow,
             request,
             RetrievalService(TavilyProvider(), DuckDuckGoProvider()),
-            OpenAICompatibleModel(),
+            _research_model(),
             ChromaEvidenceIndex(
                 OpenAICompatibleEmbeddingProvider(
                     base_url=settings.embedding_base_url,
                     model=settings.embedding_model,
                     api_key=settings.embedding_api_key,
                     dimensions=settings.embedding_dimensions,
+                    timeout=settings.embedding_timeout_seconds,
+                    batch_size=settings.embedding_batch_size,
                 ),
                 path=settings.chroma_path,
                 collection_name=settings.chroma_collection,
@@ -122,6 +142,36 @@ async def _mark_failed(repository, session: ResearchSession) -> None:
         await repository.update(session)
     except PersistenceError:
         return
+
+
+def _expansion_dependencies():
+    return (
+        RetrievalService(TavilyProvider(), DuckDuckGoProvider()),
+        _research_model(),
+        ChromaEvidenceIndex(
+            OpenAICompatibleEmbeddingProvider(
+                base_url=settings.embedding_base_url,
+                model=settings.embedding_model,
+                api_key=settings.embedding_api_key,
+                dimensions=settings.embedding_dimensions,
+                timeout=settings.embedding_timeout_seconds,
+                batch_size=settings.embedding_batch_size,
+            ),
+            path=settings.chroma_path,
+            collection_name=settings.chroma_collection,
+        ),
+    )
+
+
+@router.post("/research/expand", response_model=BranchExpansionResponse)
+async def expand_research_branch(
+    request: BranchExpansionRequest,
+) -> BranchExpansionResponse:
+    """Research one node of an existing session more deeply and merge it in."""
+    try:
+        return await expand_branch(request, get_repository(), _expansion_dependencies)
+    except BranchExpansionError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
 
 @router.get("/research/{session_id}", response_model=ResearchSession)

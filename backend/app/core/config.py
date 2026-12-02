@@ -19,6 +19,22 @@ class Settings(BaseSettings):
         default=None,
         validation_alias=AliasChoices("ARBOR_MONGODB_DATABASE", "MONGODB_DATABASE"),
     )
+    llm_base_url: str = Field(
+        default="https://api.openai.com/v1",
+        validation_alias=AliasChoices("ARBOR_LLM_BASE_URL", "LLM_BASE_URL"),
+    )
+    llm_model: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("ARBOR_LLM_MODEL", "LLM_MODEL"),
+    )
+    llm_api_key: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("ARBOR_LLM_API_KEY", "LLM_API_KEY"),
+    )
+    tavily_api_key: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("TAVILY_API_KEY", "ARBOR_TAVILY_API_KEY"),
+    )
     embedding_base_url: str = Field(
         default="https://api.openai.com/v1",
         validation_alias=AliasChoices("ARBOR_EMBEDDING_BASE_URL", "EMBEDDING_BASE_URL"),
@@ -35,6 +51,20 @@ class Settings(BaseSettings):
         default=None,
         validation_alias=AliasChoices(
             "ARBOR_EMBEDDING_DIMENSIONS", "EMBEDDING_DIMENSIONS"
+        ),
+    )
+    embedding_timeout_seconds: float = Field(
+        default=120.0,
+        gt=0,
+        validation_alias=AliasChoices(
+            "ARBOR_EMBEDDING_TIMEOUT_SECONDS", "EMBEDDING_TIMEOUT_SECONDS"
+        ),
+    )
+    embedding_batch_size: int = Field(
+        default=8,
+        ge=1,
+        validation_alias=AliasChoices(
+            "ARBOR_EMBEDDING_BATCH_SIZE", "EMBEDDING_BATCH_SIZE"
         ),
     )
     evidence_chunk_size: int = 800

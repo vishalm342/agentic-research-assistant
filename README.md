@@ -184,19 +184,30 @@ This section must be updated as work is completed.
 - [x] Synthesizer producing validated findings with evidence references.
 - [x] Critic checking evidence support and coverage.
 - [x] Knowledge Organizer producing a validated hierarchical tree.
-- [ ] Targeted branch expansion preserving unrelated nodes.
+- [x] Targeted branch expansion preserving unrelated nodes.
 - [ ] SSE progress and partial tree updates working.
 - [ ] Human-readable UI and JSON output working.
 - [x] Sparse-source and provider-failure paths tested.
+- [x] Chroma evidence chunking, embedding boundary, indexing, and run filtering tested.
+- [x] MongoDB research-session persistence, retrieval, listing, and readiness tested.
 - [ ] Evaluation suite and results documented.
 - [x] Architecture document and README updated for this backend slice.
 - [ ] Final local/deployed run verified and demo recorded.
 
-## 11. Verified initial backend setup
+## 11. Verified backend setup
 
 The backend foundation is implemented in `backend/` and is compatible with
 Python 3.12. It currently provides the FastAPI application and `/health`
-endpoint; the research workflow and integrations remain planned.
+endpoint. The research workflow uses search/scraping, deterministic evidence
+chunking, a separately configured embedding provider, and a persistent Chroma
+index. A completed session's node can be researched further with
+`POST /api/research/expand`; SSE remains planned.
+
+For a configured research run, set `ARBOR_LLM_MODEL`, `ARBOR_LLM_API_KEY`,
+`ARBOR_EMBEDDING_MODEL`, and `ARBOR_EMBEDDING_API_KEY`. Optional settings are
+`ARBOR_LLM_BASE_URL`, `ARBOR_EMBEDDING_BASE_URL`, `ARBOR_EMBEDDING_DIMENSIONS`,
+`CHROMA_PATH`, and `CHROMA_COLLECTION`. Chroma data is stored locally under
+`.data/` by default and is ignored by Git.
 
 ```bash
 python3.12 -m venv .venv

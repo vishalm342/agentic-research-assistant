@@ -5,15 +5,22 @@ from uuid import uuid4
 from langgraph.graph import END, START, StateGraph
 
 from app.contracts import (
-    Citation,
     KnowledgeNode,
     KnowledgeTree,
     ResearchFinding,
     ResearchRequest,
 )
 from app.retrieval.chroma import EvidenceIndex
-from app.retrieval.service import Retriever
+from app.retrieval.service import Retriever, SearchError
 from app.services.model import StructuredResearchModel
+from app.workflow.expansion import (
+    MIN_UNUSED_INDEXED_SOURCES,
+    BranchContext,
+    branch_finding_id,
+    citations_for,
+    finding_node,
+    merge_subtree,
+)
 from app.workflow.state import ResearchState
 
 
@@ -22,7 +29,44 @@ def build_graph(
     model: StructuredResearchModel,
     evidence_index: EvidenceIndex,
 ):
+    def branch_researcher(state: ResearchState, branch: BranchContext) -> dict:
+        """Prefer the session's indexed evidence; search the web only if needed.
+
+        On the first pass, indexed evidence is enough when it contains at least
+        MIN_UNUSED_INDEXED_SOURCES sources not already cited by the selected
+        subtree. A critic-requested refinement always adds web research.
+        """
+        request, run_id = state["request"], state["run_id"]
+        if state.get("refinement_iterations", 0) == 0:
+            indexed = evidence_index.query(request.topic, run_id)
+            unused = {item.source_id for item in indexed} - branch.subtree_source_ids
+            if len(unused) >= MIN_UNUSED_INDEXED_SOURCES:
+                return {"branch_web_research": False}
+        try:
+            sources, evidence, warnings = retriever.retrieve(
+                request, run_id, branch_id=branch.target_node_id
+            )
+        except SearchError as exc:
+            return {
+                "branch_web_research": True,
+                "warnings": [f"Branch web research failed: {exc}"],
+            }
+        # Sources already indexed for this session keep their original chunks
+        # and provenance; only genuinely new evidence is indexed for the branch.
+        evidence = [
+            item for item in evidence if item.source_id not in branch.indexed_source_ids
+        ]
+        evidence_index.upsert(evidence)
+        return {
+            "sources": sources,
+            "evidence": evidence,
+            "warnings": warnings,
+            "branch_web_research": True,
+        }
+
     def researcher(state: ResearchState) -> dict:
+        if state.get("branch") is not None:
+            return branch_researcher(state, state["branch"])
         sources, evidence, warnings = retriever.retrieve(
             state["request"], state["run_id"]
         )
@@ -44,6 +88,20 @@ def build_graph(
             }
             if not set(finding.source_ids).issubset(evidence_sources):
                 raise ValueError(f"Finding {finding.finding_id} cites unknown source")
+        branch = state.get("branch")
+        if branch is not None:
+            # Model IDs such as "f1" would collide with the original run's
+            # findings; branch findings get content-derived IDs instead.
+            findings = [
+                finding.model_copy(
+                    update={
+                        "finding_id": branch_finding_id(
+                            branch.target_node_id, finding.claim
+                        )
+                    }
+                )
+                for finding in findings
+            ]
         update = {"findings": findings}
         if not evidence:
             update["warnings"] = ["No relevant indexed evidence was retrieved."]
@@ -64,16 +122,26 @@ def build_graph(
             "refinement_requested": result.decision == "revise",
         }
 
+    def branch_organizer(state: ResearchState, branch: BranchContext) -> dict:
+        sources = {source.source_id: source for source in branch.known_sources}
+        sources.update(
+            {source.source_id: source for source in state.get("sources", [])}
+        )
+        candidates = [
+            finding_node(finding, branch.target_node_id, sources)
+            for finding in state.get("findings", [])
+        ]
+        tree, added = merge_subtree(branch.tree, branch.target_node_id, candidates)
+        return {"tree": tree, "added_node_ids": added}
+
     def organizer(state: ResearchState) -> dict:
+        if state.get("branch") is not None:
+            return branch_organizer(state, state["branch"])
         request = state["request"]
         sources = {source.source_id: source for source in state.get("sources", [])}
         children = []
         for finding in state.get("findings", []):
-            citations = [
-                Citation(source_id=sid, url=sources[sid].url, title=sources[sid].title)
-                for sid in finding.source_ids
-                if sid in sources
-            ]
+            citations = citations_for(finding, sources)
             children.append(
                 KnowledgeNode(
                     node_id=f"node_{finding.finding_id}",
@@ -138,5 +206,27 @@ def run_workflow(
             "request": request,
             "refinement_iterations": 0,
             "warnings": [],
+        }
+    )
+
+
+def run_branch_expansion(
+    request: ResearchRequest,
+    branch: BranchContext,
+    retriever: Retriever,
+    model: StructuredResearchModel,
+    evidence_index: EvidenceIndex,
+    run_id: str,
+) -> dict:
+    """Run the same four-agent graph focused on one node of an existing tree."""
+    return build_graph(retriever, model, evidence_index).invoke(
+        {
+            "run_id": run_id,
+            "request": request,
+            "branch": branch,
+            "refinement_iterations": 0,
+            "warnings": [],
+            "added_node_ids": [],
+            "branch_web_research": False,
         }
     )

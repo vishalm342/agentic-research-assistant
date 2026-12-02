@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 
 from app.contracts import (
     Citation,
+    CriticResult,
     EvidenceChunk,
     KnowledgeTree,
     ResearchFinding,
@@ -14,7 +15,25 @@ from app.contracts import (
     SourceRecord,
 )
 
-SessionStatus = Literal["created", "running", "completed", "failed"]
+SessionStatus = Literal["created", "running", "completed", "failed", "expanding"]
+ExpansionStatus = Literal["completed", "no_new_findings", "failed"]
+
+
+class BranchExpansionRecord(BaseModel):
+    """Audit record of one branch-expansion attempt on a session."""
+
+    expansion_id: str = Field(min_length=1)
+    node_id: str = Field(min_length=1)
+    instructions: str | None = None
+    status: ExpansionStatus
+    started_at: datetime
+    completed_at: datetime | None = None
+    web_research: bool = False
+    added_node_ids: list[str] = Field(default_factory=list)
+    new_source_ids: list[str] = Field(default_factory=list)
+    refinement_iterations: int = Field(default=0, ge=0)
+    warnings: list[str] = Field(default_factory=list)
+    error: str | None = None
 
 
 class ResearchSession(BaseModel):
@@ -33,6 +52,7 @@ class ResearchSession(BaseModel):
     citations: list[Citation] = Field(default_factory=list)
     tree: KnowledgeTree | None = None
     errors: list[str] = Field(default_factory=list)
+    expansions: list[BranchExpansionRecord] = Field(default_factory=list)
     completion_metadata: dict[str, str | int | float | bool] = Field(
         default_factory=dict
     )
@@ -40,3 +60,14 @@ class ResearchSession(BaseModel):
     def as_mongo(self) -> dict:
         """Serialize without leaking a driver-specific object into the model."""
         return self.model_dump(mode="json")
+
+
+class BranchExpansionResponse(BaseModel):
+    """API response for ``POST /api/research/expand``."""
+
+    session_id: str
+    node_id: str
+    status: ExpansionStatus | Literal["duplicate"]
+    expansion: BranchExpansionRecord
+    critic: CriticResult | None = None
+    session: ResearchSession

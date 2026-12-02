@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 from typing import Protocol
@@ -9,6 +10,8 @@ from typing import Protocol
 import httpx
 
 from app.contracts import EvidenceChunk
+
+logger = logging.getLogger(__name__)
 
 
 class EmbeddingError(RuntimeError):
@@ -47,7 +50,14 @@ class OpenAICompatibleEmbeddingProvider:
         model: str | None = None,
         api_key: str | None = None,
         dimensions: int | None = None,
+        timeout: float = 120.0,
+        batch_size: int = 8,
     ) -> None:
+        if batch_size < 1 or timeout <= 0:
+            raise EmbeddingError("Embedding batch size and timeout must be positive")
+        # Local servers (e.g. Ollama on CPU) embed a few chunks per second, so
+        # a whole run in one request can exceed any fixed per-request timeout.
+        self.timeout, self.batch_size = timeout, batch_size
         self.base_url = (
             base_url
             or os.getenv("ARBOR_EMBEDDING_BASE_URL", "https://api.openai.com/v1")
@@ -62,12 +72,18 @@ class OpenAICompatibleEmbeddingProvider:
             )
 
     def _embed(self, inputs: list[str]) -> list[list[float]]:
+        vectors: list[list[float]] = []
+        for start in range(0, len(inputs), self.batch_size):
+            vectors.extend(self._embed_batch(inputs[start : start + self.batch_size]))
+        return vectors
+
+    def _embed_batch(self, inputs: list[str]) -> list[list[float]]:
         try:
             response = httpx.post(
                 f"{self.base_url}/embeddings",
                 headers={"Authorization": f"Bearer {self.api_key}"},
                 json={"model": self.model, "input": inputs},
-                timeout=60,
+                timeout=self.timeout,
             )
             response.raise_for_status()
             data = response.json().get("data", [])
@@ -83,7 +99,18 @@ class OpenAICompatibleEmbeddingProvider:
         except EmbeddingError:
             raise
         except Exception as exc:
-            raise EmbeddingError(f"Embedding provider request failed: {exc}") from exc
+            # Safe diagnostics: exception type, status, batch size and timeout;
+            # never the API key, request headers, or embedding vectors.
+            detail = type(exc).__name__
+            if isinstance(exc, httpx.HTTPStatusError):
+                detail += f" HTTP {exc.response.status_code}"
+            message = (
+                f"Embedding provider request failed ({detail}) for a batch of "
+                f"{len(inputs)} input(s), model {self.model!r}, "
+                f"timeout {self.timeout:g}s"
+            )
+            logger.warning("%s: %s", message, exc)
+            raise EmbeddingError(f"{message}: {exc}") from exc
 
     def embed_documents(self, chunks: list[EvidenceChunk]) -> list[list[float]]:
         return self._embed([chunk.text for chunk in chunks]) if chunks else []

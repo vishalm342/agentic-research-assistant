@@ -30,7 +30,7 @@ class SearchProvider(Protocol):
 
 class Retriever(Protocol):
     def retrieve(
-        self, request: ResearchRequest, run_id: str
+        self, request: ResearchRequest, run_id: str, branch_id: str | None = None
     ) -> tuple[list[SourceRecord], list[EvidenceChunk], list[str]]: ...
 
 
@@ -125,7 +125,7 @@ class RetrievalService:
         self.chunker = chunker or EvidenceChunker()
 
     def retrieve(
-        self, request: ResearchRequest, run_id: str
+        self, request: ResearchRequest, run_id: str, branch_id: str | None = None
     ) -> tuple[list[SourceRecord], list[EvidenceChunk], list[str]]:
         query = request.topic + (
             " " + " ".join(request.constraints.aspects)
@@ -155,7 +155,7 @@ class RetrievalService:
                         warnings.append(f"Sparse source content: {source.url}")
                         continue
                     source.content = text
-                    evidence.extend(self.chunker.chunk(source, run_id))
+                    evidence.extend(self.chunker.chunk(source, run_id, branch_id))
                 except Exception as exc:
                     warnings.append(f"Could not retrieve {source.url}: {exc}")
         if not evidence:

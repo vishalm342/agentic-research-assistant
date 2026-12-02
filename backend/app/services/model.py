@@ -1,7 +1,6 @@
 """Structured-model boundary with an OpenAI-compatible HTTP adapter."""
 
 import json
-import os
 from typing import Protocol
 
 from app.contracts import (
@@ -50,12 +49,19 @@ class UnconfiguredModel:
 class OpenAICompatibleModel:
     """Call a configured JSON-capable chat-completions endpoint."""
 
-    def __init__(self) -> None:
-        self.base_url = os.getenv(
-            "ARBOR_LLM_BASE_URL", "https://api.openai.com/v1"
-        ).rstrip("/")
-        self.api_key = os.getenv("ARBOR_LLM_API_KEY")
-        self.model = os.getenv("ARBOR_LLM_MODEL")
+    def __init__(
+        self,
+        base_url: str | None = None,
+        model: str | None = None,
+        api_key: str | None = None,
+    ) -> None:
+        # Defaults come from Settings, which reads both real environment
+        # variables and the local .env file (os.getenv only sees the former).
+        from app.core.config import settings
+
+        self.base_url = (base_url or settings.llm_base_url).rstrip("/")
+        self.api_key = api_key or settings.llm_api_key
+        self.model = model or settings.llm_model
         if not self.api_key or not self.model:
             raise ConfigurationError(
                 "Configure ARBOR_LLM_MODEL and ARBOR_LLM_API_KEY "

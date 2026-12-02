@@ -104,6 +104,8 @@ The deadline is close, so phases are ordered by risk and dependency. Work on the
 - [x] Fetch and extract useful page text with per-source timeout and size limits.
 - [x] Deduplicate by canonical URL and preserve source metadata.
 - [x] Store evidence passages with source IDs and available locators.
+- [x] Chunk evidence deterministically and index it in Chroma with run metadata.
+- [x] Add a separately configured embedding provider with vector validation.
 - [x] Generate atomic findings linked to evidence IDs.
 - [x] Validate structured outputs; handle invalid/truncated responses with bounded repair or clear failure.
 - [ ] Add source-quality and freshness signals where data is available.
@@ -138,6 +140,7 @@ The deadline is close, so phases are ordered by risk and dependency. Work on the
 - [ ] Stream events with SSE and handle reconnect/disconnect behaviour appropriately.
 - [ ] Send partial tree updates only after they pass schema validation.
 - [ ] Persist run state/tree in a way that allows a later branch expansion to load the previous tree.
+- [x] Persist current research sessions and results in MongoDB with stable IDs.
 - [ ] Build a readable expandable tree UI with node detail, sources, score explanations, loading state, and error/empty states.
 - [ ] Ensure the UI can also display a structured JSON result.
 

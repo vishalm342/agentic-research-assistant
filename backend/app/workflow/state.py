@@ -1,6 +1,6 @@
 """Typed shared state and reducers used by the LangGraph workflow."""
 
-from typing import Annotated, TypedDict
+from typing import Annotated, Any, TypedDict
 
 from app.contracts import (
     CriticResult,
@@ -66,3 +66,8 @@ class ResearchState(TypedDict, total=False):
     warnings: Annotated[list[str], merge_warnings]
     refinement_iterations: int
     refinement_requested: bool
+    # Branch-expansion mode only (see app.workflow.expansion). `branch` is an
+    # input set once by the caller; the other two are single-writer outputs.
+    branch: Any
+    branch_web_research: bool
+    added_node_ids: list[str]
