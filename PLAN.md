@@ -77,8 +77,11 @@ The deadline is close, so phases are ordered by risk and dependency. Work on the
 
 ### Phase 0 — Repository bootstrap and audit
 
-- [ ] Create the new repository and add this `README.md` and `PLAN.md`.
-- [ ] Add a suitable `.gitignore`, `.env.example`, license decision, and initial project folders.
+- [x] Create the repository foundation and preserve this `README.md` and `PLAN.md`.
+- [x] Add a suitable `.gitignore`, `.env.example`, and initial backend project folders.
+- [x] Add a minimal FastAPI app, centralized settings, `/health` endpoint, and a passing health test.
+- [x] Separate runtime and development dependencies with Python 3.12-compatible pins.
+- [ ] Decide on a license before distribution.
 - [ ] Record the exact ResearchFlow commit/branch inspected and the files/components considered reusable.
 - [ ] Run the existing backend and frontend, if possible; record current commands and failures.
 - [ ] Verify LLM provider configuration, model name, token limits, timeouts, search fallback, persistence, and current SSE behaviour from code/config—not from README claims.
