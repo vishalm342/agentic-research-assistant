@@ -30,8 +30,46 @@ class SearchProvider(Protocol):
 
 class Retriever(Protocol):
     def retrieve(
-        self, request: ResearchRequest
+        self, request: ResearchRequest, run_id: str
     ) -> tuple[list[SourceRecord], list[EvidenceChunk], list[str]]: ...
+
+
+class EvidenceChunker:
+    """Deterministically split source content while retaining provenance."""
+
+    def __init__(self, size: int = 800, overlap: int = 120) -> None:
+        if size <= 0 or overlap < 0 or overlap >= size:
+            raise ValueError(
+                "chunk size must be positive and overlap smaller than size"
+            )
+        self.size, self.overlap = size, overlap
+
+    def chunk(
+        self, source: SourceRecord, run_id: str, branch_id: str | None = None
+    ) -> list[EvidenceChunk]:
+        text = source.content.strip()
+        if not text:
+            return []
+        step = self.size - self.overlap
+        chunks = []
+        for index, start in enumerate(range(0, len(text), step)):
+            chunk_text = text[start : start + self.size]
+            if len(chunk_text) < 20:
+                break
+            chunks.append(
+                EvidenceChunk(
+                    evidence_id=f"{source.source_id}:chunk:{index}",
+                    source_id=source.source_id,
+                    source_url=source.url,
+                    source_title=source.title,
+                    chunk_index=index,
+                    run_id=run_id,
+                    branch_id=branch_id,
+                    text=chunk_text,
+                    locator=f"characters {start}-{start + len(chunk_text)}",
+                )
+            )
+        return chunks
 
 
 def canonical_url(url: str) -> str:
@@ -77,12 +115,17 @@ def extract_text(html: str, limit: int = 12000) -> str:
 
 class RetrievalService:
     def __init__(
-        self, primary: SearchProvider, fallback: SearchProvider, timeout: float = 10.0
+        self,
+        primary: SearchProvider,
+        fallback: SearchProvider,
+        timeout: float = 10.0,
+        chunker: EvidenceChunker | None = None,
     ) -> None:
         self.primary, self.fallback, self.timeout = primary, fallback, timeout
+        self.chunker = chunker or EvidenceChunker()
 
     def retrieve(
-        self, request: ResearchRequest
+        self, request: ResearchRequest, run_id: str
     ) -> tuple[list[SourceRecord], list[EvidenceChunk], list[str]]:
         query = request.topic + (
             " " + " ".join(request.constraints.aspects)
@@ -112,13 +155,7 @@ class RetrievalService:
                         warnings.append(f"Sparse source content: {source.url}")
                         continue
                     source.content = text
-                    evidence.append(
-                        EvidenceChunk(
-                            evidence_id=f"ev_{source.source_id}",
-                            source_id=source.source_id,
-                            text=text[:5000],
-                        )
-                    )
+                    evidence.extend(self.chunker.chunk(source, run_id))
                 except Exception as exc:
                     warnings.append(f"Could not retrieve {source.url}: {exc}")
         if not evidence:

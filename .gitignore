@@ -11,3 +11,4 @@ htmlcov/
 test-results/
 backend/data/
 backend/chroma/
+.data/
