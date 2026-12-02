@@ -1,16 +1,16 @@
 """Small provider adapters; credentials and endpoints stay centralized."""
 
-import os
-
 import httpx
 
 from app.contracts import ResearchRequest
+from app.core.config import settings
 from app.retrieval.service import SearchError, SearchHit
 
 
 class TavilyProvider:
     def __init__(self, api_key: str | None = None) -> None:
-        self.api_key = api_key or os.getenv("TAVILY_API_KEY")
+        # Settings reads both real environment variables and the local .env.
+        self.api_key = api_key or settings.tavily_api_key
 
     def search(self, query: str, request: ResearchRequest) -> list[SearchHit]:
         if not self.api_key:

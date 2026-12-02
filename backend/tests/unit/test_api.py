@@ -1,3 +1,6 @@
+import asyncio
+import threading
+
 import httpx
 import pytest
 
@@ -14,12 +17,13 @@ from app.persistence.repository import (
 
 @pytest.mark.asyncio
 async def test_research_returns_configuration_error_without_model(monkeypatch):
-    monkeypatch.delenv("ARBOR_LLM_MODEL", raising=False)
-    monkeypatch.delenv("ARBOR_LLM_API_KEY", raising=False)
+    monkeypatch.setattr(research_route.settings, "llm_model", None)
+    monkeypatch.setattr(research_route.settings, "llm_api_key", None)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.post("/api/research", json={"topic": "a real topic"})
     assert response.status_code == 503
+    assert response.json()["detail"] == "Research model is not configured"
 
 
 @pytest.mark.asyncio
@@ -35,8 +39,8 @@ async def test_research_returns_validated_result(monkeypatch):
             confidence_score=0,
         ),
     )
-    monkeypatch.setenv("ARBOR_LLM_MODEL", "test-model")
-    monkeypatch.setenv("ARBOR_LLM_API_KEY", "test-key")
+    monkeypatch.setattr(research_route.settings, "llm_model", "test-model")
+    monkeypatch.setattr(research_route.settings, "llm_api_key", "test-key")
     monkeypatch.setenv("ARBOR_EMBEDDING_MODEL", "test-embedding")
     monkeypatch.setenv("ARBOR_EMBEDDING_API_KEY", "test-key")
     monkeypatch.setattr(
@@ -98,3 +102,55 @@ async def test_readiness_reports_unavailable_persistence(monkeypatch):
         response = await client.get("/ready")
     assert response.status_code == 503
     assert response.json()["detail"] == "MongoDB persistence is unavailable"
+
+
+@pytest.mark.asyncio
+async def test_research_workflow_does_not_block_event_loop(monkeypatch):
+    release = threading.Event()
+    finished_while_running = []
+    tree = KnowledgeTree(
+        topic="a real topic",
+        root=KnowledgeNode(
+            node_id="root",
+            title="a real topic",
+            insight="grounded",
+            relevance_score=1,
+            confidence_score=0,
+        ),
+    )
+
+    def slow_workflow(*args, **kwargs):
+        # Blocks its thread until /health has been served concurrently.
+        release.wait(timeout=5)
+        finished_while_running.append(release.is_set())
+        return {
+            "critic": CriticResult(
+                decision="accept", evidence_coverage=0, source_quality=0
+            ),
+            "tree": tree,
+        }
+
+    monkeypatch.setattr(research_route.settings, "llm_model", "test-model")
+    monkeypatch.setattr(research_route.settings, "llm_api_key", "test-key")
+    monkeypatch.setenv("ARBOR_EMBEDDING_MODEL", "test-embedding")
+    monkeypatch.setenv("ARBOR_EMBEDDING_API_KEY", "test-key")
+    monkeypatch.setattr(
+        research_route, "ChromaEvidenceIndex", lambda *args, **kwargs: object()
+    )
+    monkeypatch.setattr(research_route, "run_workflow", slow_workflow)
+    repository = InMemorySessionRepository()
+    monkeypatch.setattr(research_route, "get_repository", lambda: repository)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        research_task = asyncio.create_task(
+            client.post("/api/research", json={"topic": "a real topic"})
+        )
+        await asyncio.sleep(0.05)
+        health = await asyncio.wait_for(client.get("/health"), timeout=2)
+        release.set()
+        research = await asyncio.wait_for(research_task, timeout=5)
+
+    assert health.status_code == 200
+    assert research.status_code == 200
+    assert finished_while_running == [True]

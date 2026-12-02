@@ -1,6 +1,6 @@
 """First real research API endpoint."""
 
-import os
+import asyncio
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -31,9 +31,17 @@ def _tree_citations(node: KnowledgeNode) -> list[Citation]:
     return citations
 
 
+def _research_model() -> OpenAICompatibleModel:
+    return OpenAICompatibleModel(
+        base_url=settings.llm_base_url,
+        model=settings.llm_model,
+        api_key=settings.llm_api_key,
+    )
+
+
 @router.post("/research", response_model=ResearchResult)
 async def research(request: ResearchRequest) -> ResearchResult:
-    if not os.getenv("ARBOR_LLM_MODEL") or not os.getenv("ARBOR_LLM_API_KEY"):
+    if not settings.llm_model or not settings.llm_api_key:
         raise HTTPException(status_code=503, detail="Research model is not configured")
     repository = get_repository()
     session = ResearchSession(
@@ -49,16 +57,21 @@ async def research(request: ResearchRequest) -> ResearchResult:
             status_code=503, detail="Research session persistence is unavailable"
         ) from exc
     try:
-        state = run_workflow(
+        # The graph makes blocking network calls (search, LLM, embeddings,
+        # Chroma); run it off the event loop so other requests stay responsive.
+        state = await asyncio.to_thread(
+            run_workflow,
             request,
             RetrievalService(TavilyProvider(), DuckDuckGoProvider()),
-            OpenAICompatibleModel(),
+            _research_model(),
             ChromaEvidenceIndex(
                 OpenAICompatibleEmbeddingProvider(
                     base_url=settings.embedding_base_url,
                     model=settings.embedding_model,
                     api_key=settings.embedding_api_key,
                     dimensions=settings.embedding_dimensions,
+                    timeout=settings.embedding_timeout_seconds,
+                    batch_size=settings.embedding_batch_size,
                 ),
                 path=settings.chroma_path,
                 collection_name=settings.chroma_collection,
