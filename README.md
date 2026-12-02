@@ -178,18 +178,18 @@ This section must be updated as work is completed.
 
 - [ ] New repository initialized and project configuration verified.
 - [ ] Existing ResearchFlow components audited for reuse.
-- [ ] LangGraph state contract and reducers tested.
-- [ ] Structured evidence and finding schemas implemented.
-- [ ] Researcher and retrieval path working.
-- [ ] Synthesizer producing validated findings with evidence references.
-- [ ] Critic checking evidence support and coverage.
-- [ ] Knowledge Organizer producing a validated hierarchical tree.
+- [x] LangGraph state contract and reducers tested.
+- [x] Structured evidence and finding schemas implemented.
+- [x] Researcher and retrieval path working.
+- [x] Synthesizer producing validated findings with evidence references.
+- [x] Critic checking evidence support and coverage.
+- [x] Knowledge Organizer producing a validated hierarchical tree.
 - [ ] Targeted branch expansion preserving unrelated nodes.
 - [ ] SSE progress and partial tree updates working.
 - [ ] Human-readable UI and JSON output working.
-- [ ] Sparse-source and provider-failure paths tested.
+- [x] Sparse-source and provider-failure paths tested.
 - [ ] Evaluation suite and results documented.
-- [ ] Architecture document, README, and demo walkthrough complete.
+- [x] Architecture document and README updated for this backend slice.
 - [ ] Final local/deployed run verified and demo recorded.
 
 ## 11. Verified initial backend setup

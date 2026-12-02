@@ -90,32 +90,32 @@ The deadline is close, so phases are ordered by risk and dependency. Work on the
 
 ### Phase 1 — State contract and minimal graph
 
-- [ ] Define request, evidence, finding, critic feedback, tree, expansion request, progress event, and error structures.
-- [ ] Decide which fields are single-writer and which fields need reducers.
-- [ ] Add reducer tests for concurrent contributions, duplicates, and conflicts.
-- [ ] Build a minimal StateGraph with clear nodes, edges, conditional routing, and a bounded loop.
+- [x] Define request, evidence, finding, critic feedback, tree, expansion request, progress event, and error structures.
+- [x] Decide which fields are single-writer and which fields need reducers.
+- [x] Add reducer tests for concurrent contributions, duplicates, and conflicts.
+- [x] Build a minimal StateGraph with clear nodes, edges, conditional routing, and a bounded loop.
 - [ ] Capture state transitions during a local run.
 
 **Exit:** graph control flow and state merge behaviour are explainable and tested.
 
 ### Phase 2 — Evidence-first retrieval and synthesis
 
-- [ ] Normalize search results into source records.
-- [ ] Fetch and extract useful page text with per-source timeout and size limits.
-- [ ] Deduplicate by canonical URL and preserve source metadata.
-- [ ] Store evidence passages with source IDs and available locators.
-- [ ] Generate atomic findings linked to evidence IDs.
-- [ ] Validate structured outputs; handle invalid/truncated responses with bounded repair or clear failure.
+- [x] Normalize search results into source records.
+- [x] Fetch and extract useful page text with per-source timeout and size limits.
+- [x] Deduplicate by canonical URL and preserve source metadata.
+- [x] Store evidence passages with source IDs and available locators.
+- [x] Generate atomic findings linked to evidence IDs.
+- [x] Validate structured outputs; handle invalid/truncated responses with bounded repair or clear failure.
 - [ ] Add source-quality and freshness signals where data is available.
 
 **Exit:** a small research run produces findings whose citations can be manually verified against retrieved evidence.
 
 ### Phase 3 — Critic and Knowledge Organizer
 
-- [ ] Critic checks evidence support, source diversity/quality, missing aspects, contradictions, and unsupported claims.
-- [ ] Define a bounded refine/research decision and a clear stop condition.
-- [ ] Organizer groups findings into topic → subtopic → finding nodes.
-- [ ] Validate stable node IDs, parent-child links, source references, and required node fields.
+- [x] Critic checks evidence support, source diversity/quality, missing aspects, contradictions, and unsupported claims.
+- [x] Define a bounded refine/research decision and a clear stop condition.
+- [x] Organizer groups findings into topic → subtopic → finding nodes.
+- [x] Validate stable node IDs, parent-child links, source references, and required node fields.
 - [ ] Mark weakly supported findings honestly; do not invent citations or certainty.
 
 **Exit:** a valid tree is produced from evidence, and a failed validation is recoverable or reported clearly.
