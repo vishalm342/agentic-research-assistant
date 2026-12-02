@@ -98,6 +98,15 @@ class KnowledgeTree(BaseModel):
         return self
 
 
+class BranchExpansionRequest(BaseModel):
+    """Ask for deeper research on one node of a persisted research session."""
+
+    session_id: str = Field(min_length=1, max_length=200)
+    node_id: str = Field(min_length=1, max_length=200)
+    instructions: str | None = Field(default=None, min_length=3, max_length=300)
+    max_refinements: int = Field(default=1, ge=0, le=3)
+
+
 class ResearchResult(BaseModel):
     run_id: str = Field(default_factory=lambda: str(uuid4()))
     request: ResearchRequest

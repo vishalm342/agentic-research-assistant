@@ -5,7 +5,12 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Protocol
 
-from app.persistence.models import ResearchSession
+from pydantic import TypeAdapter
+
+from app.persistence.models import ResearchSession, SessionStatus
+
+# Matches how ResearchSession.as_mongo() serializes datetimes.
+_JSON_DATETIME = TypeAdapter(datetime)
 
 
 class PersistenceError(RuntimeError):
@@ -31,6 +36,12 @@ class SessionRepository(Protocol):
 
     async def list(self, limit: int, offset: int) -> list[ResearchSession]: ...
 
+    async def transition_status(
+        self, session_id: str, expected: SessionStatus, new: SessionStatus
+    ) -> bool:
+        """Atomically set ``new`` only if the stored status is ``expected``."""
+        ...
+
     async def close(self) -> None: ...
 
 
@@ -51,6 +62,11 @@ class UnavailableSessionRepository:
         raise PersistenceUnavailable(self.reason)
 
     async def list(self, limit: int, offset: int) -> list[ResearchSession]:
+        raise PersistenceUnavailable(self.reason)
+
+    async def transition_status(
+        self, session_id: str, expected: SessionStatus, new: SessionStatus
+    ) -> bool:
         raise PersistenceUnavailable(self.reason)
 
     async def close(self) -> None:
@@ -95,6 +111,17 @@ class InMemorySessionRepository:
             ResearchSession.model_validate(item.model_dump())
             for item in ordered[offset : offset + limit]
         ]
+
+    async def transition_status(
+        self, session_id: str, expected: SessionStatus, new: SessionStatus
+    ) -> bool:
+        session = self._sessions.get(session_id)
+        if session is None or session.status != expected:
+            return False
+        self._sessions[session_id] = session.model_copy(
+            update={"status": new, "updated_at": datetime.now(timezone.utc)}
+        )
+        return True
 
     async def close(self) -> None:
         return None
@@ -178,6 +205,25 @@ class MongoResearchSessionRepository:
             return result
         except Exception as exc:
             raise PersistenceUnavailable("Could not list research sessions") from exc
+
+    async def transition_status(
+        self, session_id: str, expected: SessionStatus, new: SessionStatus
+    ) -> bool:
+        try:
+            result = await self.collection.update_one(
+                {"_id": session_id, "status": expected},
+                {
+                    "$set": {
+                        "status": new,
+                        "updated_at": _JSON_DATETIME.dump_python(
+                            datetime.now(timezone.utc), mode="json"
+                        ),
+                    }
+                },
+            )
+            return result.modified_count == 1
+        except Exception as exc:
+            raise PersistenceUnavailable("Could not update session status") from exc
 
     async def close(self) -> None:
         self.client.close()
