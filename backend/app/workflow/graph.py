@@ -210,6 +210,25 @@ def run_workflow(
     )
 
 
+def stream_workflow(
+    request: ResearchRequest,
+    retriever: Retriever,
+    model: StructuredResearchModel,
+    evidence_index: EvidenceIndex,
+    run_id: str | None = None,
+):
+    """Yield validated LangGraph state snapshots after each executed node."""
+    yield from build_graph(retriever, model, evidence_index).stream(
+        {
+            "run_id": run_id or str(uuid4()),
+            "request": request,
+            "refinement_iterations": 0,
+            "warnings": [],
+        },
+        stream_mode="values",
+    )
+
+
 def run_branch_expansion(
     request: ResearchRequest,
     branch: BranchContext,

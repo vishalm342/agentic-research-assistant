@@ -1,4 +1,5 @@
 import asyncio
+import json
 import threading
 
 import httpx
@@ -13,6 +14,36 @@ from app.persistence.repository import (
     InMemorySessionRepository,
     UnavailableSessionRepository,
 )
+
+
+def _stream_states(tree):
+    critic = CriticResult(decision="accept", evidence_coverage=0.8, source_quality=0.9)
+    return iter(
+        [
+            {"sources": [], "evidence": [], "warnings": []},
+            {"sources": [], "evidence": [], "findings": ["finding"]},
+            {
+                "sources": [],
+                "evidence": [],
+                "findings": [],
+                "critic": critic,
+                "refinement_iterations": 0,
+            },
+            {"critic": critic, "tree": tree, "findings": []},
+        ]
+    )
+
+
+def _event_names(body: str):
+    return [line.removeprefix("event: ") for line in body.splitlines() if line.startswith("event:")]
+
+
+def _event_payloads(body: str):
+    return [
+        json.loads(line.removeprefix("data: "))
+        for line in body.splitlines()
+        if line.startswith("data:")
+    ]
 
 
 @pytest.mark.asyncio
@@ -88,6 +119,73 @@ async def test_session_get_and_list_endpoints(monkeypatch):
     assert get_response.json()["request"]["topic"] == "stored topic"
     assert list_response.status_code == 200
     assert list_response.json()[0]["session_id"] == "run-1"
+
+
+@pytest.mark.asyncio
+async def test_research_stream_orders_events_and_persists_final_tree(monkeypatch):
+    repository = InMemorySessionRepository()
+    tree = KnowledgeTree(
+        topic="stream topic",
+        root=KnowledgeNode(
+            node_id="root",
+            title="stream topic",
+            insight="grounded",
+            relevance_score=1,
+            confidence_score=0.8,
+        ),
+    )
+    monkeypatch.setattr(research_route.settings, "llm_model", "test-model")
+    monkeypatch.setattr(research_route.settings, "llm_api_key", "test-key")
+    monkeypatch.setattr(research_route, "get_repository", lambda: repository)
+    monkeypatch.setattr(research_route, "ChromaEvidenceIndex", lambda *a, **k: object())
+    monkeypatch.setattr(research_route, "stream_workflow", lambda *a, **k: _stream_states(tree))
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post("/api/research/stream", json={"topic": "stream topic"})
+
+    names = _event_names(response.text)
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert names == [
+        "session_started",
+        "research_progress",
+        "synthesis_progress",
+        "critic_progress",
+        "tree_update",
+        "completed",
+    ]
+    payloads = _event_payloads(response.text)
+    assert all(set(payload) == {"event_type", "data"} for payload in payloads)
+    assert payloads[-1]["data"]["result_ref"].startswith("/api/research/")
+    stored = (await repository.list(limit=10, offset=0))[0]
+    assert stored.status == "completed"
+    assert stored.tree == tree
+    assert payloads[4]["data"]["tree"]["root"]["node_id"] == "root"
+
+
+@pytest.mark.asyncio
+async def test_research_stream_failure_is_safe_and_persists_failed_session(monkeypatch):
+    repository = InMemorySessionRepository()
+    monkeypatch.setattr(research_route.settings, "llm_model", "test-model")
+    monkeypatch.setattr(research_route.settings, "llm_api_key", "test-key")
+    monkeypatch.setattr(research_route, "get_repository", lambda: repository)
+    monkeypatch.setattr(research_route, "ChromaEvidenceIndex", lambda *a, **k: object())
+
+    def failing_stream(*args, **kwargs):
+        raise RuntimeError("provider secret must not escape")
+
+    monkeypatch.setattr(research_route, "stream_workflow", failing_stream)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post("/api/research/stream", json={"topic": "stream topic"})
+
+    assert response.status_code == 200
+    assert _event_names(response.text) == ["session_started", "failed"]
+    assert "provider secret" not in response.text
+    stored = (await repository.list(limit=10, offset=0))[0]
+    assert stored.status == "failed"
+    assert stored.errors == ["Research workflow failed"]
 
 
 @pytest.mark.asyncio
