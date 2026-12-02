@@ -30,10 +30,16 @@ async def test_research_returns_validated_result(monkeypatch):
     )
     monkeypatch.setenv("ARBOR_LLM_MODEL", "test-model")
     monkeypatch.setenv("ARBOR_LLM_API_KEY", "test-key")
+    monkeypatch.setenv("ARBOR_EMBEDDING_MODEL", "test-embedding")
+    monkeypatch.setenv("ARBOR_EMBEDDING_API_KEY", "test-key")
+    monkeypatch.setattr(
+        research_route, "ChromaEvidenceIndex", lambda *args, **kwargs: object()
+    )
     monkeypatch.setattr(
         research_route,
         "run_workflow",
         lambda *args: {
+            "run_id": "run-1",
             "sources": [],
             "evidence": [],
             "findings": [],

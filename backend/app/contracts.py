@@ -39,6 +39,11 @@ class SourceRecord(BaseModel):
 class EvidenceChunk(BaseModel):
     evidence_id: str = Field(min_length=1)
     source_id: str = Field(min_length=1)
+    source_url: HttpUrl
+    source_title: str = Field(min_length=1, max_length=500)
+    chunk_index: int = Field(ge=0)
+    run_id: str = Field(min_length=1)
+    branch_id: str | None = None
     text: str = Field(min_length=20, max_length=10000)
     locator: str | None = None
 

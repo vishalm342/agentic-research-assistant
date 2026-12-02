@@ -12,6 +12,10 @@ SOURCE = SourceRecord(source_id="s1", url="https://example.com/a", title="Exampl
 EVIDENCE = EvidenceChunk(
     evidence_id="e1",
     source_id="s1",
+    source_url="https://example.com/a",
+    source_title="Example",
+    chunk_index=0,
+    run_id="run-1",
     text="This is enough evidence text for a deterministic test.",
 )
 FINDING = ResearchFinding(
@@ -28,9 +32,9 @@ class FakeRetriever:
     def __init__(self):
         self.calls = 0
 
-    def retrieve(self, request):
+    def retrieve(self, request, run_id):
         self.calls += 1
-        return [SOURCE], [EVIDENCE], []
+        return [SOURCE], [EVIDENCE.model_copy(update={"run_id": run_id})], []
 
 
 class FakeModel:
@@ -46,6 +50,17 @@ class FakeModel:
         )
 
 
+class FakeIndex:
+    def __init__(self):
+        self.rows = {}
+
+    def upsert(self, chunks):
+        self.rows.update({chunk.evidence_id: chunk for chunk in chunks})
+
+    def query(self, query, run_id, limit=8):
+        return [chunk for chunk in self.rows.values() if chunk.run_id == run_id][:limit]
+
+
 def test_reducers_replace_duplicate_ids_without_growth():
     assert merge_findings([FINDING], [FINDING]) == [FINDING]
 
@@ -53,7 +68,10 @@ def test_reducers_replace_duplicate_ids_without_growth():
 def test_graph_refines_once_then_organizes_tree():
     retriever = FakeRetriever()
     state = run_workflow(
-        ResearchRequest(topic="test topic", max_refinements=1), retriever, FakeModel()
+        ResearchRequest(topic="test topic", max_refinements=1),
+        retriever,
+        FakeModel(),
+        FakeIndex(),
     )
     assert retriever.calls == 2
     assert state["refinement_iterations"] == 1

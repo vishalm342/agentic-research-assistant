@@ -1,10 +1,23 @@
 from app.contracts import ResearchRequest
 from app.retrieval.service import (
+    EvidenceChunker,
     RetrievalService,
     SearchHit,
     canonical_url,
     normalize_hits,
 )
+
+
+def test_chunk_boundaries_overlap_and_provenance():
+    source = normalize_hits([SearchHit("https://example.com/a", "Example")])[0]
+    source.content = "abcdefghij" * 10
+    chunks = EvidenceChunker(size=30, overlap=10).chunk(source, "run-1", "branch-a")
+    assert [item.chunk_index for item in chunks] == [0, 1, 2, 3, 4]
+    assert chunks[0].text[-10:] == chunks[1].text[:10]
+    assert all(item.source_id == source.source_id for item in chunks)
+    assert all(
+        item.run_id == "run-1" and item.branch_id == "branch-a" for item in chunks
+    )
 
 
 def test_url_normalization_and_deduplication():
@@ -58,7 +71,7 @@ def test_search_fallback_and_scrape_failure(monkeypatch):
 
     monkeypatch.setattr("app.retrieval.service.httpx.Client", Client)
     sources, evidence, warnings = RetrievalService(Primary(), Fallback()).retrieve(
-        ResearchRequest(topic="a topic")
+        ResearchRequest(topic="a topic"), "run-1"
     )
     assert len(sources) == 2
     assert len(evidence) == 1

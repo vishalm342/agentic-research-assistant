@@ -5,6 +5,12 @@ import os
 from fastapi import APIRouter, HTTPException
 
 from app.contracts import ResearchRequest, ResearchResult
+from app.core.config import settings
+from app.retrieval.chroma import ChromaEvidenceIndex, EvidenceIndexError
+from app.retrieval.embeddings import (
+    EmbeddingError,
+    OpenAICompatibleEmbeddingProvider,
+)
 from app.retrieval.providers import DuckDuckGoProvider, TavilyProvider
 from app.retrieval.service import RetrievalService
 from app.services.model import ConfigurationError, OpenAICompatibleModel
@@ -22,8 +28,19 @@ async def research(request: ResearchRequest) -> ResearchResult:
             request,
             RetrievalService(TavilyProvider(), DuckDuckGoProvider()),
             OpenAICompatibleModel(),
+            ChromaEvidenceIndex(
+                OpenAICompatibleEmbeddingProvider(
+                    base_url=settings.embedding_base_url,
+                    model=settings.embedding_model,
+                    api_key=settings.embedding_api_key,
+                    dimensions=settings.embedding_dimensions,
+                ),
+                path=settings.chroma_path,
+                collection_name=settings.chroma_collection,
+            ),
         )
         return ResearchResult(
+            run_id=state["run_id"],
             request=request,
             sources=state.get("sources", []),
             evidence=state.get("evidence", []),
@@ -34,6 +51,8 @@ async def research(request: ResearchRequest) -> ResearchResult:
             warnings=state.get("warnings", []),
         )
     except ConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except (EmbeddingError, EvidenceIndexError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(

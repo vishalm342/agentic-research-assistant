@@ -1,5 +1,7 @@
 """Readable four-responsibility LangGraph with a bounded critic loop."""
 
+from uuid import uuid4
+
 from langgraph.graph import END, START, StateGraph
 
 from app.contracts import (
@@ -9,18 +11,26 @@ from app.contracts import (
     ResearchFinding,
     ResearchRequest,
 )
+from app.retrieval.chroma import EvidenceIndex
 from app.retrieval.service import Retriever
 from app.services.model import StructuredResearchModel
 from app.workflow.state import ResearchState
 
 
-def build_graph(retriever: Retriever, model: StructuredResearchModel):
+def build_graph(
+    retriever: Retriever,
+    model: StructuredResearchModel,
+    evidence_index: EvidenceIndex,
+):
     def researcher(state: ResearchState) -> dict:
-        sources, evidence, warnings = retriever.retrieve(state["request"])
+        sources, evidence, warnings = retriever.retrieve(
+            state["request"], state["run_id"]
+        )
+        evidence_index.upsert(evidence)
         return {"sources": sources, "evidence": evidence, "warnings": warnings}
 
     def synthesizer(state: ResearchState) -> dict:
-        evidence = state.get("evidence", [])
+        evidence = evidence_index.query(state["request"].topic, state["run_id"])
         evidence_by_id = {item.evidence_id: item for item in evidence}
         findings = [
             ResearchFinding.model_validate(item)
@@ -34,11 +44,16 @@ def build_graph(retriever: Retriever, model: StructuredResearchModel):
             }
             if not set(finding.source_ids).issubset(evidence_sources):
                 raise ValueError(f"Finding {finding.finding_id} cites unknown source")
-        return {"findings": findings}
+        update = {"findings": findings}
+        if not evidence:
+            update["warnings"] = ["No relevant indexed evidence was retrieved."]
+        return update
 
     def critic(state: ResearchState) -> dict:
         result = model.critique(
-            state["request"], state.get("findings", []), state.get("evidence", [])
+            state["request"],
+            state.get("findings", []),
+            evidence_index.query(state["request"].topic, state["run_id"]),
         )
         iteration = state.get("refinement_iterations", 0) + (
             1 if result.decision == "revise" else 0
@@ -111,8 +126,16 @@ def build_graph(retriever: Retriever, model: StructuredResearchModel):
 
 
 def run_workflow(
-    request: ResearchRequest, retriever: Retriever, model: StructuredResearchModel
+    request: ResearchRequest,
+    retriever: Retriever,
+    model: StructuredResearchModel,
+    evidence_index: EvidenceIndex,
 ) -> dict:
-    return build_graph(retriever, model).invoke(
-        {"request": request, "refinement_iterations": 0, "warnings": []}
+    return build_graph(retriever, model, evidence_index).invoke(
+        {
+            "run_id": str(uuid4()),
+            "request": request,
+            "refinement_iterations": 0,
+            "warnings": [],
+        }
     )

@@ -1,1 +1,1 @@
-"""Retrieval adapters will be added in later milestones."""
+"""Search, chunking, embedding, and vector-index retrieval adapters."""

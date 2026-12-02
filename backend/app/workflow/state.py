@@ -56,6 +56,7 @@ def merge_warnings(existing: list[str], incoming: list[str]) -> list[str]:
 
 
 class ResearchState(TypedDict, total=False):
+    run_id: str
     request: ResearchRequest
     sources: Annotated[list[SourceRecord], merge_sources]
     evidence: Annotated[list[EvidenceChunk], merge_evidence]
