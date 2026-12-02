@@ -1,0 +1,2 @@
+# Root-level convenience entrypoint. The backend owns the actual pins.
+-r backend/requirements.txt

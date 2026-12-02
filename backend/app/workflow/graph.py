@@ -130,10 +130,11 @@ def run_workflow(
     retriever: Retriever,
     model: StructuredResearchModel,
     evidence_index: EvidenceIndex,
+    run_id: str | None = None,
 ) -> dict:
     return build_graph(retriever, model, evidence_index).invoke(
         {
-            "run_id": str(uuid4()),
+            "run_id": run_id or str(uuid4()),
             "request": request,
             "refinement_iterations": 0,
             "warnings": [],
