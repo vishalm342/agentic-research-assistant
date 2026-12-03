@@ -43,7 +43,7 @@ function useNow(active: boolean) {
 
 function researcherDetail(live?: LiveRun) {
   const p = live?.progress
-  if (p && live?.phase === 'streaming' && !live.findings) {
+  if (p && live?.phase === 'streaming' && live.stage === 'research') {
     if (p.stage === 'search') return `${plural(p.total, 'source')} found`
     if (p.stage === 'fetch') return `reading ${p.done}/${p.total} pages`
     return `embedding ${p.done}/${p.total} passages`
@@ -82,7 +82,16 @@ function RunStages({ session, live }: { session: ResearchSession; live?: LiveRun
     },
     { key: 'organizer', name: 'Knowledge organizer', icon: <Network size={14} />, done: kinds.has('tree') },
   ]
-  const activeIndex = stages.findIndex((s) => !s.done)
+  // While streaming, the backend's event order says which node is running now
+  // (a Critic "revise" sends the run back to the Researcher). History-based
+  // `done` flags are only right once the run has finished.
+  const liveIndex = streaming ? stages.findIndex((s) => s.key === live!.stage) : -1
+  if (liveIndex !== -1) {
+    stages.forEach((s, index) => {
+      s.done = index < liveIndex
+    })
+  }
+  const activeIndex = liveIndex !== -1 ? liveIndex : stages.findIndex((s) => !s.done)
 
   return (
     <div className="stages">
