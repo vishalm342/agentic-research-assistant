@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import logging
 import math
-import time
 from typing import Protocol
 
 import httpx
 
 from app.contracts import EvidenceChunk
+from app.workflow import progress
 from app.workflow.progress import report
 
 logger = logging.getLogger(__name__)
 
-# Low-tier Voyage accounts can enforce a very small RPM limit. A full 60-second
-# wait on the final retry lets a request survive a rolling one-minute window.
+# Low-tier Voyage accounts can enforce a very small RPM limit (3 RPM without a
+# payment method), so back-off must be able to span a rolling one-minute
+# window. The total wait per batch is bounded so a run cannot stall for
+# minutes; a Stop interrupts the wait (see progress.sleep).
 _MAX_RATE_LIMIT_RETRIES = 6
+_MAX_RETRY_AFTER_SECONDS = 60.0
+_MAX_RATE_LIMIT_WAIT_SECONDS = 75.0
 
 
 class EmbeddingError(RuntimeError):
@@ -101,6 +105,7 @@ class VoyageEmbeddingProvider:
         return vectors
 
     def _embed_batch(self, inputs: list[str], input_type: str) -> list[list[float]]:
+        waited = 0.0
         try:
             for retry_index in range(_MAX_RATE_LIMIT_RETRIES + 1):
                 try:
@@ -139,6 +144,10 @@ class VoyageEmbeddingProvider:
                         delay = 0
                     if delay <= 0:
                         delay = min(2**retry_index, 60)
+                    delay = min(delay, _MAX_RETRY_AFTER_SECONDS)
+                    if waited + delay > _MAX_RATE_LIMIT_WAIT_SECONDS:
+                        raise
+                    waited += delay
                     logger.warning(
                         "Voyage rate limit reached for a batch of %d %s input(s); "
                         "retrying after %.1f seconds (attempt %d/%d)",
@@ -148,7 +157,7 @@ class VoyageEmbeddingProvider:
                         retry_index + 1,
                         _MAX_RATE_LIMIT_RETRIES,
                     )
-                    time.sleep(delay)
+                    progress.sleep(delay)
             raise AssertionError("Unreachable after Voyage retry loop")
         except EmbeddingError:
             raise
@@ -156,13 +165,21 @@ class VoyageEmbeddingProvider:
             # Safe diagnostics: exception type, status, batch size and timeout;
             # never the API key, request headers, or embedding vectors.
             detail = type(exc).__name__
+            rate_limited = False
             if isinstance(exc, httpx.HTTPStatusError):
                 detail += f" HTTP {exc.response.status_code}"
+                rate_limited = exc.response.status_code == 429
             message = (
                 f"Voyage embedding request failed ({detail}) for a batch of "
                 f"{len(inputs)} {input_type} input(s), model {self.model!r}, "
                 f"timeout {self.timeout:g}s"
             )
+            if rate_limited:
+                message += (
+                    f". Voyage rate limit still exceeded after {waited:g}s of "
+                    "retries: check the account's rate limits and billing in the "
+                    "Voyage dashboard, or wait and try again"
+                )
             logger.warning("%s", message)
             raise EmbeddingError(message) from exc
 

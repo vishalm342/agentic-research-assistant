@@ -130,7 +130,7 @@ def test_document_batch_retries_voyage_429_after_three_batches(monkeypatch):
         return FakeResponse(len(json["input"]))
 
     monkeypatch.setattr(embeddings.httpx, "post", fake_post)
-    monkeypatch.setattr(embeddings.time, "sleep", delays.append)
+    monkeypatch.setattr(embeddings.progress.time, "sleep", delays.append)
 
     vectors = provider(batch_size=8).embed_documents([chunk()] * 33)
 

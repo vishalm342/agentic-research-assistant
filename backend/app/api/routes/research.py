@@ -32,7 +32,11 @@ from app.retrieval.embeddings import EmbeddingError, VoyageEmbeddingProvider
 from app.retrieval.providers import DuckDuckGoProvider, TavilyProvider
 from app.retrieval.service import NoEvidenceError, RetrievalService, SearchError
 from app.services.branch_expansion import BranchExpansionError, expand_branch
-from app.services.model import ConfigurationError, OpenAICompatibleModel
+from app.services.model import (
+    ConfigurationError,
+    ModelRateLimitError,
+    OpenAICompatibleModel,
+)
 from app.workflow.graph import run_workflow, stream_workflow
 from app.workflow.progress import RunCancelled, reporting
 
@@ -50,7 +54,9 @@ def _failure_reason(exc: BaseException) -> str | None:
 
     These messages are composed by Arbor itself and never contain credentials.
     """
-    if isinstance(exc, (NoEvidenceError, SearchError, ConfigurationError)):
+    if isinstance(
+        exc, (NoEvidenceError, SearchError, ConfigurationError, ModelRateLimitError)
+    ):
         return str(exc)
     cause: BaseException | None = exc
     while cause is not None:
@@ -216,13 +222,16 @@ def _stream_worker(
     or node boundary; a single in-flight HTTP/LLM call cannot be interrupted.
     """
 
-    def on_progress(stage: str, data: dict) -> None:
+    def check_cancelled() -> None:
         if cancel is not None and cancel.is_set():
             raise RunCancelled
+
+    def on_progress(stage: str, data: dict) -> None:
+        check_cancelled()
         loop.call_soon_threadsafe(queue.put_nowait, ("progress", (stage, data)))
 
     try:
-        with reporting(on_progress):
+        with reporting(on_progress, check_cancelled):
             _consume_stream(request, session_id, queue, loop, cancel)
     except RunCancelled:
         loop.call_soon_threadsafe(queue.put_nowait, ("cancelled", None))

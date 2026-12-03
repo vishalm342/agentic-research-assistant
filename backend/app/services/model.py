@@ -1,6 +1,7 @@
 """Structured-model boundary with an OpenAI-compatible HTTP adapter."""
 
 import json
+import logging
 from typing import Protocol
 
 from pydantic import ValidationError
@@ -12,9 +13,22 @@ from app.contracts import (
     ResearchRequest,
 )
 
+logger = logging.getLogger(__name__)
+
+# Hosted free tiers (e.g. Groq) enforce small tokens-per-minute limits, and a
+# deep run sends several large prompts in quick succession. Back off on 429,
+# honouring Retry-After, within a bounded total wait that a Stop interrupts.
+_MAX_RATE_LIMIT_RETRIES = 5
+_MAX_RETRY_AFTER_SECONDS = 60.0
+_MAX_RATE_LIMIT_WAIT_SECONDS = 90.0
+
 
 class ConfigurationError(RuntimeError):
     pass
+
+
+class ModelRateLimitError(RuntimeError):
+    """The LLM provider kept rate-limiting; the message is user-safe."""
 
 
 class StructuredResearchModel(Protocol):
@@ -27,6 +41,13 @@ class StructuredResearchModel(Protocol):
         findings: list[ResearchFinding],
         evidence: list[EvidenceChunk],
     ) -> CriticResult: ...
+
+
+def _retry_after_seconds(value: str | None) -> float:
+    try:
+        return float(value) if value else 0.0
+    except ValueError:
+        return 0.0
 
 
 class UnconfiguredModel:
@@ -79,17 +100,45 @@ class OpenAICompatibleModel:
         ]
         if repair:
             messages.append({"role": "user", "content": repair})
-        response = httpx.post(
-            f"{self.base_url}/chat/completions",
-            headers={"Authorization": f"Bearer {self.api_key}"},
-            json={
-                "model": self.model,
-                "temperature": 0,
-                "response_format": {"type": "json_object"},
-                "messages": messages,
-            },
-            timeout=60,
-        )
+        from app.workflow import progress
+
+        waited = 0.0
+        for retry_index in range(_MAX_RATE_LIMIT_RETRIES + 1):
+            response = httpx.post(
+                f"{self.base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                json={
+                    "model": self.model,
+                    "temperature": 0,
+                    "response_format": {"type": "json_object"},
+                    "messages": messages,
+                },
+                timeout=60,
+            )
+            if getattr(response, "status_code", None) != 429:
+                break
+            delay = _retry_after_seconds(response.headers.get("Retry-After"))
+            if delay <= 0:
+                delay = min(2 ** (retry_index + 1), 30)
+            delay = min(delay, _MAX_RETRY_AFTER_SECONDS)
+            if (
+                retry_index >= _MAX_RATE_LIMIT_RETRIES
+                or waited + delay > _MAX_RATE_LIMIT_WAIT_SECONDS
+            ):
+                raise ModelRateLimitError(
+                    f"The language model provider ({self.model}) is rate limiting "
+                    f"requests (HTTP 429) after {waited:g}s of retries. Check the "
+                    "provider's rate limits (tokens per minute) in its dashboard, "
+                    "wait a minute and retry, or use a shallower depth."
+                )
+            logger.warning(
+                "LLM rate limit reached; retrying after %.1f seconds (attempt %d/%d)",
+                delay,
+                retry_index + 1,
+                _MAX_RATE_LIMIT_RETRIES,
+            )
+            waited += delay
+            progress.sleep(delay)
         response.raise_for_status()
         return json.loads(response.json()["choices"][0]["message"]["content"])
 

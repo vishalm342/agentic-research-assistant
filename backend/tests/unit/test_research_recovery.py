@@ -3,6 +3,7 @@
 Everything here is mocked; no live search, LLM or embedding provider is used.
 """
 
+import time
 from datetime import date
 
 import httpx
@@ -13,9 +14,11 @@ from app.api.routes import research as research_route
 from app.contracts import ResearchRequest
 from app.main import app
 from app.persistence.repository import InMemorySessionRepository
-from app.retrieval.embeddings import EmbeddingError
+from app.retrieval import embeddings
+from app.retrieval.embeddings import EmbeddingError, VoyageEmbeddingProvider
 from app.retrieval.service import RetrievalService, SearchHit, published_day
 from app.workflow import graph, progress
+from app.workflow.progress import RunCancelled
 
 DIMENSIONS = 1024
 
@@ -242,3 +245,148 @@ async def test_embedding_failure_reason_reaches_failed_event(monkeypatch):
     assert "Voyage rate limit still exceeded" in body
     assert session.status == "failed"
     assert "Voyage rate limit" in session.errors[0]
+
+
+# --- Rate-limit retries are bounded and cancellable --------------------------
+
+
+def _voyage():
+    return VoyageEmbeddingProvider(
+        base_url="https://api.voyageai.com/v1",
+        model="voyage-4-lite",
+        api_key="test-secret-key",
+        dimensions=DIMENSIONS,
+    )
+
+
+def _always_429(retry_after=None):
+    calls = []
+
+    def fake_post(url, headers, json, timeout):
+        calls.append(json)
+        headers = {"Retry-After": retry_after} if retry_after else {}
+        response = httpx.Response(
+            429, request=httpx.Request("POST", url), headers=headers
+        )
+        response.raise_for_status()
+
+    return calls, fake_post
+
+
+def test_rate_limit_retries_are_bounded_and_error_is_actionable(monkeypatch):
+    calls, fake_post = _always_429()
+    delays = []
+    monkeypatch.setattr(embeddings.httpx, "post", fake_post)
+    monkeypatch.setattr(progress.time, "sleep", delays.append)
+    with pytest.raises(EmbeddingError) as error:
+        _voyage().embed_query("topic")
+    assert sum(delays) <= embeddings._MAX_RATE_LIMIT_WAIT_SECONDS
+    assert len(calls) == len(delays) + 1
+    message = str(error.value)
+    assert "HTTP 429" in message and "Voyage dashboard" in message
+    assert "test-secret-key" not in message
+
+
+def test_huge_retry_after_is_capped(monkeypatch):
+    calls, fake_post = _always_429(retry_after="3600")
+    delays = []
+    monkeypatch.setattr(embeddings.httpx, "post", fake_post)
+    monkeypatch.setattr(progress.time, "sleep", delays.append)
+    with pytest.raises(EmbeddingError):
+        _voyage().embed_query("topic")
+    assert delays and max(delays) <= embeddings._MAX_RETRY_AFTER_SECONDS
+    assert sum(delays) <= embeddings._MAX_RATE_LIMIT_WAIT_SECONDS
+
+
+def test_stop_interrupts_rate_limit_backoff(monkeypatch):
+    calls, fake_post = _always_429(retry_after="30")
+    monkeypatch.setattr(embeddings.httpx, "post", fake_post)
+    stopped = {"value": False}
+
+    def check():
+        if stopped["value"]:
+            raise RunCancelled
+
+    real_sleep = time.sleep
+
+    def fast_sleep(seconds):
+        stopped["value"] = True  # the user presses Stop during the wait
+        real_sleep(0)
+
+    monkeypatch.setattr(progress.time, "sleep", fast_sleep)
+    started = time.monotonic()
+    with progress.reporting(lambda stage, data: None, check):
+        with pytest.raises(RunCancelled):
+            _voyage().embed_query("topic")
+    assert time.monotonic() - started < 2
+    assert len(calls) == 1
+
+
+# --- LLM (Groq) 429 on the Critic: back off instead of failing the run ---------
+
+
+def _llm_responses(statuses, retry_after="2"):
+    import json as _json
+
+    calls = []
+
+    def fake_post(url, headers, json, timeout):
+        calls.append(json)
+        status = statuses[min(len(calls) - 1, len(statuses) - 1)]
+        request = httpx.Request("POST", url)
+        if status == 429:
+            return httpx.Response(
+                429, request=request, headers={"Retry-After": retry_after}
+            )
+        body = {
+            "choices": [
+                {
+                    "message": {
+                        "content": _json.dumps(
+                            {
+                                "decision": "accept",
+                                "evidence_coverage": 0.9,
+                                "source_quality": 0.9,
+                            }
+                        )
+                    }
+                }
+            ]
+        }
+        return httpx.Response(200, request=request, json=body)
+
+    return calls, fake_post
+
+
+def _critique(model):
+    return model.critique(ResearchRequest(topic="topic"), [], [chunk("run")])
+
+
+def test_critic_retries_llm_429_then_succeeds(monkeypatch):
+    from app.services import model as model_module
+
+    calls, fake_post = _llm_responses([429, 429, 200], retry_after="7")
+    delays = []
+    monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(progress.time, "sleep", delays.append)
+    llm = model_module.OpenAICompatibleModel("https://llm.test/v1", "m", "secret")
+    assert _critique(llm).decision == "accept"
+    assert len(calls) == 3
+    assert delays == [7.0, 7.0]
+
+
+def test_critic_llm_429_exhaustion_is_bounded_and_actionable(monkeypatch):
+    from app.api.routes.research import _failure_reason
+    from app.services import model as model_module
+
+    calls, fake_post = _llm_responses([429], retry_after="3600")
+    delays = []
+    monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(progress.time, "sleep", delays.append)
+    llm = model_module.OpenAICompatibleModel("https://llm.test/v1", "m", "secret")
+    with pytest.raises(model_module.ModelRateLimitError) as error:
+        _critique(llm)
+    assert sum(delays) <= model_module._MAX_RATE_LIMIT_WAIT_SECONDS
+    assert max(delays) <= model_module._MAX_RETRY_AFTER_SECONDS
+    reason = _failure_reason(error.value)
+    assert reason and "HTTP 429" in reason and "secret" not in reason
