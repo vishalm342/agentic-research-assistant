@@ -24,7 +24,9 @@ import {
   appendActivity,
   entry,
   expansionActivity,
+  liveStageAfter,
   type ActivityEntry,
+  type LiveStage,
 } from './activity'
 
 export type LivePhase = 'streaming' | 'completed' | 'failed' | 'disconnected' | 'cancelled'
@@ -37,6 +39,8 @@ export interface LiveRun {
   findings: number
   refinements: number
   critic?: 'accept' | 'revise'
+  /** Graph node running now, derived from the backend's event order. */
+  stage: LiveStage
   /** Latest in-node Researcher progress, straight from the backend. */
   progress?: { stage: 'search' | 'fetch' | 'embed'; done: number; total: number }
 }
@@ -188,7 +192,14 @@ function reducer(state: State, action: Action): State {
         view: 'session',
         live: {
           ...state.live,
-          [id]: { phase: 'streaming', sources: 0, evidence: 0, findings: 0, refinements: 0 },
+          [id]: {
+            phase: 'streaming',
+            stage: 'research',
+            sources: 0,
+            evidence: 0,
+            findings: 0,
+            refinements: 0,
+          },
         },
         activity: { ...state.activity, [id]: action.activity },
       }
@@ -198,7 +209,7 @@ function reducer(state: State, action: Action): State {
       const run = state.live[id]
       const session = state.sessions[id]
       if (!run || !session) return state
-      const nextRun: LiveRun = { ...run }
+      const nextRun: LiveRun = { ...run, stage: liveStageAfter(run.stage, event) }
       let nextSession = session
       switch (event.event_type) {
         case 'research_progress':

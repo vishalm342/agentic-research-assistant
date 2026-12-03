@@ -13,7 +13,7 @@ from app.contracts import (
 )
 from app.core.research_budget import budget_for_depth
 from app.retrieval.chroma import EvidenceIndex
-from app.retrieval.service import Retriever, SearchError
+from app.retrieval.service import NoEvidenceError, Retriever, SearchError
 from app.services.model import StructuredResearchModel
 from app.workflow.expansion import (
     MIN_UNUSED_INDEXED_SOURCES,
@@ -32,6 +32,33 @@ def _retrieve(retriever, request, run_id, branch_id=None, focus=None):
     if focus and "research_focus" in parameters:
         kwargs["research_focus"] = focus
     return retriever.retrieve(request, run_id, **kwargs)
+
+
+def _no_evidence_message(metadata: dict, warnings: list[str]) -> str:
+    parts = ["No usable evidence was retrieved, so the research cannot continue."]
+    if "search_results" in metadata:
+        parts.append(f"Search returned {metadata['search_results']} result(s).")
+    excluded = [
+        f"{metadata[key]} {label}"
+        for key, label in (
+            ("domain_excluded", "outside the preferred domains"),
+            ("date_excluded", "outside the date range"),
+            ("unknown_date_excluded", "with no verifiable publication date"),
+        )
+        if metadata.get(key)
+    ]
+    if excluded:
+        parts.append(
+            "Excluded: " + "; ".join(excluded) + ". Try widening the constraints."
+        )
+    details = [
+        warning
+        for warning in warnings
+        if not warning.startswith(("Excluded ", "No usable evidence"))
+    ]
+    if details:
+        parts.append("Details: " + "; ".join(details[:3]))
+    return " ".join(parts)
 
 
 def build_graph(
@@ -91,6 +118,12 @@ def build_graph(
             state["run_id"],
             focus=state.get("refinement_focus", []),
         )
+        if not evidence and not state.get("evidence"):
+            # Synthesis, critique and refinement cannot ground anything without
+            # evidence; stop with the actual reason instead of looping on it.
+            raise NoEvidenceError(
+                _no_evidence_message(getattr(retriever, "last_metadata", {}), warnings)
+            )
         evidence_index.upsert(evidence)
         return {
             "sources": sources,

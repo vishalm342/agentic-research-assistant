@@ -6,6 +6,32 @@ import type {
 import { plural, toDate } from '../lib/format'
 import { treeStats } from '../lib/tree'
 
+/** The graph node currently running in a live run. */
+export type LiveStage = 'research' | 'synthesis' | 'critic' | 'organizer'
+
+/**
+ * Advance the running stage from one stream event. The backend graph always
+ * runs researcher -> synthesizer -> critic -> (researcher | organizer), and a
+ * *_progress event is sent only when its node has finished, so the next node
+ * is the one now running. Other events leave the stage unchanged.
+ */
+export function liveStageAfter(current: LiveStage, event: StreamEvent): LiveStage {
+  switch (event.event_type) {
+    case 'research_activity':
+      return 'research'
+    case 'research_progress':
+      return 'synthesis'
+    case 'synthesis_progress':
+      return 'critic'
+    case 'critic_progress':
+      return event.data.will_refine ? 'research' : 'organizer'
+    case 'tree_update':
+      return 'organizer'
+    default:
+      return current
+  }
+}
+
 export type ActivityKind =
   | 'request'
   | 'session'
