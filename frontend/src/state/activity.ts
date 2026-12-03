@@ -84,7 +84,9 @@ export function activityFromEvent(event: StreamEvent): ActivityEntry {
             tone: 'success',
           })
         : entry('critic', 'Critic requested refinement', {
-            detail: `Refinement ${event.data.refinement_iterations}`,
+            detail: event.data.will_refine
+              ? `Additional research requested: ${(event.data.focus ?? []).join('; ') || 'address coverage and support concerns'}`
+              : `No additional passes configured; ${event.data.focus?.join('; ') || 'current findings retained'}`,
             tone: 'warning',
           })
     case 'tree_update': {
@@ -194,6 +196,48 @@ export function activityFromRecord(session: ResearchSession): ActivityEntry[] {
     entry('session', 'Session created', { at: session.created_at, origin: 'record' }),
   ]
   const meta = session.completion_metadata
+  const researchMeta = session.research_metadata
+  items.push(
+    entry('request', 'Research requested', {
+      at: session.created_at,
+      origin: 'record',
+      detail: `${session.request.depth} depth · up to ${session.request.max_refinements} refinement ${session.request.max_refinements === 1 ? 'pass' : 'passes'}`,
+    }),
+  )
+  if (typeof researchMeta.provider_used === 'string') {
+    items.push(
+      entry('research', 'Search scope applied', {
+        at: session.completed_at ?? session.updated_at,
+        origin: 'record',
+        detail: `${researchMeta.provider_used} provider · domain filter: ${String(researchMeta.domain_filter ?? 'not requested')} · date filter: ${String(researchMeta.date_filter ?? 'not requested')}`,
+      }),
+    )
+  }
+  const limitations = researchMeta.limitations
+  if (Array.isArray(limitations)) {
+    for (const limitation of limitations) {
+      if (typeof limitation === 'string') {
+        items.push(
+          entry('warning', 'Research scope limitation', {
+            at: session.completed_at ?? session.updated_at,
+            origin: 'record',
+            tone: 'warning',
+            detail: limitation,
+          }),
+        )
+      }
+    }
+  }
+  if (meta.critic_decision === 'accept' || meta.critic_decision === 'revise') {
+    items.push(
+      entry('critic', meta.critic_decision === 'accept' ? 'Critic accepted findings' : 'Critic review completed', {
+        at: session.completed_at ?? session.updated_at,
+        origin: 'record',
+        tone: meta.critic_decision === 'accept' ? 'success' : 'warning',
+        detail: `After ${plural(Number(meta.refinement_iterations ?? 0), 'refinement')}`,
+      }),
+    )
+  }
   if (session.completed_at) {
     const sources = Number(meta.source_count ?? session.sources.length)
     const evidence = Number(meta.evidence_count ?? session.evidence.length)
