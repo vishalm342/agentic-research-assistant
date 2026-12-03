@@ -1,6 +1,7 @@
 """Validated application contracts for Arbor's research workflow."""
 
-from datetime import datetime, timezone
+import re
+from datetime import date, datetime, timezone
 from typing import Literal
 from uuid import uuid4
 
@@ -14,9 +15,29 @@ class ResearchConstraints(BaseModel):
 
     domains: list[str] = Field(default_factory=list, max_length=20)
     sources: list[str] = Field(default_factory=list, max_length=20)
-    start_date: str | None = None
-    end_date: str | None = None
+    start_date: date | None = None
+    end_date: date | None = None
     aspects: list[str] = Field(default_factory=list, max_length=20)
+
+    @model_validator(mode="after")
+    def validate_scope(self) -> "ResearchConstraints":
+        domain_pattern = re.compile(r"^(?:\*\.)?(?:[a-z0-9-]+\.)+[a-z]{2,}$", re.I)
+        normalized = []
+        for value in self.domains:
+            domain = value.strip().lower().rstrip(".")
+            if not domain_pattern.fullmatch(domain):
+                raise ValueError(f"Invalid domain: {value}")
+            normalized.append(domain)
+        self.domains = list(dict.fromkeys(normalized))
+        self.sources = list(
+            dict.fromkeys(value.strip() for value in self.sources if value.strip())
+        )
+        self.aspects = list(
+            dict.fromkeys(value.strip() for value in self.aspects if value.strip())
+        )
+        if self.start_date and self.end_date and self.start_date > self.end_date:
+            raise ValueError("start_date must be on or before end_date")
+        return self
 
 
 class ResearchRequest(BaseModel):
@@ -24,6 +45,15 @@ class ResearchRequest(BaseModel):
     depth: Depth = "medium"
     constraints: ResearchConstraints = Field(default_factory=ResearchConstraints)
     max_refinements: int = Field(default=1, ge=0, le=3)
+
+    @model_validator(mode="after")
+    def validate_refinement_budget(self) -> "ResearchRequest":
+        cap = {"shallow": 1, "medium": 2, "deep": 3}[self.depth]
+        if self.max_refinements > cap:
+            raise ValueError(
+                f"{self.depth} depth supports at most {cap} refinement pass(es)"
+            )
+        return self
 
 
 class SourceRecord(BaseModel):
@@ -117,3 +147,4 @@ class ResearchResult(BaseModel):
     tree: KnowledgeTree
     refinement_iterations: int = Field(ge=0)
     warnings: list[str] = Field(default_factory=list)
+    research_metadata: dict[str, object] = Field(default_factory=dict)

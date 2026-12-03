@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
+from datetime import date
 from typing import Protocol
 from urllib.parse import urldefrag, urlsplit, urlunsplit
 
@@ -11,6 +12,9 @@ import httpx
 from bs4 import BeautifulSoup
 
 from app.contracts import EvidenceChunk, ResearchRequest, SourceRecord
+from app.core.config import settings
+from app.core.research_budget import budget_for_depth
+from app.workflow.progress import report
 
 
 class SearchError(RuntimeError):
@@ -22,6 +26,7 @@ class SearchHit:
     url: str
     title: str
     snippet: str = ""
+    published_date: str | None = None
 
 
 class SearchProvider(Protocol):
@@ -37,12 +42,16 @@ class Retriever(Protocol):
 class EvidenceChunker:
     """Deterministically split source content while retaining provenance."""
 
-    def __init__(self, size: int = 800, overlap: int = 120) -> None:
+    def __init__(
+        self, size: int = 800, overlap: int = 120, max_chunks: int | None = None
+    ) -> None:
         if size <= 0 or overlap < 0 or overlap >= size:
             raise ValueError(
                 "chunk size must be positive and overlap smaller than size"
             )
-        self.size, self.overlap = size, overlap
+        if max_chunks is not None and max_chunks < 1:
+            raise ValueError("max_chunks must be at least 1")
+        self.size, self.overlap, self.max_chunks = size, overlap, max_chunks
 
     def chunk(
         self, source: SourceRecord, run_id: str, branch_id: str | None = None
@@ -55,6 +64,8 @@ class EvidenceChunker:
         for index, start in enumerate(range(0, len(text), step)):
             chunk_text = text[start : start + self.size]
             if len(chunk_text) < 20:
+                break
+            if self.max_chunks is not None and index >= self.max_chunks:
                 break
             chunks.append(
                 EvidenceChunk(
@@ -101,6 +112,9 @@ def normalize_hits(hits: list[SearchHit]) -> list[SourceRecord]:
                 url=url,
                 title=hit.title or url,
                 snippet=hit.snippet,
+                metadata={"published_date": hit.published_date}
+                if hit.published_date
+                else {},
             ),
         )
     return list(records.values())
@@ -122,31 +136,131 @@ class RetrievalService:
         chunker: EvidenceChunker | None = None,
     ) -> None:
         self.primary, self.fallback, self.timeout = primary, fallback, timeout
-        self.chunker = chunker or EvidenceChunker()
+        self.chunker = chunker or EvidenceChunker(
+            max_chunks=settings.max_chunks_per_source
+        )
+        self.last_metadata: dict = {}
 
     def retrieve(
-        self, request: ResearchRequest, run_id: str, branch_id: str | None = None
+        self,
+        request: ResearchRequest,
+        run_id: str,
+        branch_id: str | None = None,
+        research_focus: list[str] | None = None,
     ) -> tuple[list[SourceRecord], list[EvidenceChunk], list[str]]:
-        query = request.topic + (
-            " " + " ".join(request.constraints.aspects)
-            if request.constraints.aspects
-            else ""
-        )
+        constraints = request.constraints
+        terms = [
+            request.topic,
+            *constraints.aspects,
+            *constraints.sources,
+            *(research_focus or []),
+        ]
+        query = " ".join(dict.fromkeys(term.strip() for term in terms if term.strip()))
+        if (
+            constraints.domains
+            and getattr(self.primary, "supports_domain_filter", False) is False
+        ):
+            query += " " + " ".join(
+                f"site:{d.removeprefix('*.')}" for d in constraints.domains
+            )
         warnings: list[str] = []
+        provider_used = "primary"
+        budget = budget_for_depth(request.depth)
         try:
             hits = self.primary.search(query, request)
         except Exception as exc:
             warnings.append(f"Primary search failed: {exc}")
             hits = []
         if not hits:
+            provider_used = "fallback"
             try:
                 hits = self.fallback.search(query, request)
             except Exception as exc:
                 raise SearchError(f"Search providers failed: {exc}") from exc
+        domain_excluded = date_excluded = unknown_date_excluded = 0
+        filtered_hits = []
+        for hit in hits:
+            host = urlsplit(hit.url).hostname or ""
+            if constraints.domains and not any(
+                host == domain.removeprefix("*.")
+                or host.endswith("." + domain.removeprefix("*."))
+                for domain in constraints.domains
+            ):
+                domain_excluded += 1
+                continue
+            if constraints.start_date or constraints.end_date:
+                try:
+                    published = date.fromisoformat((hit.published_date or "")[:10])
+                except ValueError:
+                    unknown_date_excluded += 1
+                    continue
+                if (constraints.start_date and published < constraints.start_date) or (
+                    constraints.end_date and published > constraints.end_date
+                ):
+                    date_excluded += 1
+                    continue
+            filtered_hits.append(hit)
+        if constraints.sources:
+            preferences = [value.casefold() for value in constraints.sources]
+
+            def source_match_count(hit: SearchHit) -> int:
+                text = " ".join((hit.title, hit.snippet, hit.url)).casefold()
+                return sum(preference in text for preference in preferences)
+
+            filtered_hits.sort(key=source_match_count, reverse=True)
+        hits = filtered_hits[: budget.sources]
         sources = normalize_hits(hits)
+        self.last_metadata = {
+            "depth": request.depth,
+            "budget": budget.__dict__,
+            "provider_used": provider_used,
+            "domain_filter": (
+                "provider_restriction_and_strict_postfilter"
+                if provider_used == "primary"
+                and getattr(self.primary, "supports_domain_filter", False)
+                else "strict_postfilter"
+            )
+            if constraints.domains
+            else "not_requested",
+            "date_filter": (
+                "provider_date_range_and_strict_known_date_postfilter"
+                if provider_used == "primary"
+                and getattr(self.primary, "supports_date_filter", False)
+                else "strict_known_date_postfilter"
+            )
+            if (constraints.start_date or constraints.end_date)
+            else "not_requested",
+            "source_preferences": "best_effort_unverified"
+            if constraints.sources
+            else "not_requested",
+            "domain_excluded": domain_excluded,
+            "date_excluded": date_excluded,
+            "unknown_date_excluded": unknown_date_excluded,
+            "limitations": (
+                [
+                    "Source type preferences are query hints and are not "
+                    "independently verified."
+                ]
+                if constraints.sources
+                else []
+            ),
+        }
+        if constraints.domains and domain_excluded:
+            warnings.append(
+                f"Excluded {domain_excluded} search result(s) outside "
+                "preferred domains."
+            )
+        if unknown_date_excluded:
+            warnings.append(
+                f"Excluded {unknown_date_excluded} result(s) with no "
+                "verifiable publication date."
+            )
+        report("search", total=len(sources))
         evidence: list[EvidenceChunk] = []
+        max_chunks = min(budget.chunks_per_source, settings.max_chunks_per_source)
+        chunker = EvidenceChunker(self.chunker.size, self.chunker.overlap, max_chunks)
         with httpx.Client(timeout=self.timeout, follow_redirects=True) as client:
-            for source in sources:
+            for done, source in enumerate(sources, start=1):
                 try:
                     response = client.get(str(source.url))
                     response.raise_for_status()
@@ -155,9 +269,17 @@ class RetrievalService:
                         warnings.append(f"Sparse source content: {source.url}")
                         continue
                     source.content = text
-                    evidence.extend(self.chunker.chunk(source, run_id, branch_id))
+                    evidence.extend(
+                        chunker.chunk(source, run_id, branch_id)[
+                            : max(0, budget.passages - len(evidence))
+                        ]
+                    )
+                    if len(evidence) >= budget.passages:
+                        break
                 except Exception as exc:
                     warnings.append(f"Could not retrieve {source.url}: {exc}")
+                # Outside the try: a cancel raised here must not be swallowed.
+                report("fetch", done=done, total=len(sources), passages=len(evidence))
         if not evidence:
             warnings.append("No usable evidence was retrieved.")
         return sources, evidence, warnings

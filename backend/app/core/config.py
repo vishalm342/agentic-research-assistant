@@ -67,6 +67,14 @@ class Settings(BaseSettings):
             "ARBOR_EMBEDDING_BATCH_SIZE", "EMBEDDING_BATCH_SIZE"
         ),
     )
+    # Bound per-source indexing volume and hosted embedding cost.
+    max_chunks_per_source: int = Field(
+        default=10,
+        ge=1,
+        validation_alias=AliasChoices(
+            "ARBOR_MAX_CHUNKS_PER_SOURCE", "MAX_CHUNKS_PER_SOURCE"
+        ),
+    )
     evidence_chunk_size: int = 800
     evidence_chunk_overlap: int = 120
     evidence_top_k: int = 8

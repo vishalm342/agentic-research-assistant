@@ -1,5 +1,6 @@
 """Readable four-responsibility LangGraph with a bounded critic loop."""
 
+import inspect
 from uuid import uuid4
 
 from langgraph.graph import END, START, StateGraph
@@ -10,6 +11,7 @@ from app.contracts import (
     ResearchFinding,
     ResearchRequest,
 )
+from app.core.research_budget import budget_for_depth
 from app.retrieval.chroma import EvidenceIndex
 from app.retrieval.service import Retriever, SearchError
 from app.services.model import StructuredResearchModel
@@ -22,6 +24,14 @@ from app.workflow.expansion import (
     merge_subtree,
 )
 from app.workflow.state import ResearchState
+
+
+def _retrieve(retriever, request, run_id, branch_id=None, focus=None):
+    kwargs = {"branch_id": branch_id} if branch_id is not None else {}
+    parameters = inspect.signature(retriever.retrieve).parameters
+    if focus and "research_focus" in parameters:
+        kwargs["research_focus"] = focus
+    return retriever.retrieve(request, run_id, **kwargs)
 
 
 def build_graph(
@@ -37,14 +47,18 @@ def build_graph(
         subtree. A critic-requested refinement always adds web research.
         """
         request, run_id = state["request"], state["run_id"]
-        if state.get("refinement_iterations", 0) == 0:
+        if not state.get("refinement_requested"):
             indexed = evidence_index.query(request.topic, run_id)
             unused = {item.source_id for item in indexed} - branch.subtree_source_ids
             if len(unused) >= MIN_UNUSED_INDEXED_SOURCES:
                 return {"branch_web_research": False}
         try:
-            sources, evidence, warnings = retriever.retrieve(
-                request, run_id, branch_id=branch.target_node_id
+            sources, evidence, warnings = _retrieve(
+                retriever,
+                request,
+                run_id,
+                branch.target_node_id,
+                state.get("refinement_focus", []),
             )
         except SearchError as exc:
             return {
@@ -62,32 +76,66 @@ def build_graph(
             "evidence": evidence,
             "warnings": warnings,
             "branch_web_research": True,
+            "refinement_iterations": state.get("refinement_iterations", 0)
+            + int(state.get("refinement_requested", False)),
+            "research_metadata": getattr(retriever, "last_metadata", {}),
+            "research_passes": state.get("research_passes", 0) + 1,
         }
 
     def researcher(state: ResearchState) -> dict:
         if state.get("branch") is not None:
             return branch_researcher(state, state["branch"])
-        sources, evidence, warnings = retriever.retrieve(
-            state["request"], state["run_id"]
+        sources, evidence, warnings = _retrieve(
+            retriever,
+            state["request"],
+            state["run_id"],
+            focus=state.get("refinement_focus", []),
         )
         evidence_index.upsert(evidence)
-        return {"sources": sources, "evidence": evidence, "warnings": warnings}
+        return {
+            "sources": sources,
+            "evidence": evidence,
+            "warnings": warnings,
+            "research_metadata": getattr(retriever, "last_metadata", {}),
+            "refinement_iterations": state.get("refinement_iterations", 0)
+            + int(state.get("refinement_requested", False)),
+            "research_passes": state.get("research_passes", 0) + 1,
+        }
 
     def synthesizer(state: ResearchState) -> dict:
-        evidence = evidence_index.query(state["request"].topic, state["run_id"])
+        request = state["request"]
+        query = " ".join(
+            [
+                request.topic,
+                *request.constraints.aspects,
+                *state.get("refinement_focus", []),
+            ]
+        )
+        evidence = evidence_index.query(
+            query,
+            state["run_id"],
+            limit=budget_for_depth(request.depth).retrieval_top_k,
+        )
         evidence_by_id = {item.evidence_id: item for item in evidence}
-        findings = [
-            ResearchFinding.model_validate(item)
-            for item in model.synthesize(state["request"], evidence)
-        ]
-        for finding in findings:
-            if not set(finding.evidence_ids).issubset(evidence_by_id):
-                raise ValueError(f"Finding {finding.finding_id} cites unknown evidence")
-            evidence_sources = {
-                evidence_by_id[item].source_id for item in finding.evidence_ids
-            }
-            if not set(finding.source_ids).issubset(evidence_sources):
-                raise ValueError(f"Finding {finding.finding_id} cites unknown source")
+        findings: list[ResearchFinding] = []
+        dropped = 0
+        for raw in model.synthesize(state["request"], evidence):
+            finding = ResearchFinding.model_validate(raw)
+            # Keep only citations to passages actually supplied; derive the
+            # sources from those passages so a finding can never cite a source
+            # it was not grounded in. Findings left without evidence are dropped.
+            cited = [eid for eid in finding.evidence_ids if eid in evidence_by_id]
+            if not cited:
+                dropped += 1
+                continue
+            sources = list(
+                dict.fromkeys(evidence_by_id[eid].source_id for eid in cited)
+            )
+            findings.append(
+                finding.model_copy(
+                    update={"evidence_ids": cited, "source_ids": sources}
+                )
+            )
         branch = state.get("branch")
         if branch is not None:
             # Model IDs such as "f1" would collide with the original run's
@@ -102,24 +150,59 @@ def build_graph(
                 )
                 for finding in findings
             ]
-        update = {"findings": findings}
+        update: dict = {
+            "findings": findings,
+            "synthesis_passes": state.get("synthesis_passes", 0) + 1,
+        }
+        warnings = []
         if not evidence:
-            update["warnings"] = ["No relevant indexed evidence was retrieved."]
+            warnings.append("No relevant indexed evidence was retrieved.")
+        if dropped:
+            warnings.append(
+                f"Dropped {dropped} finding(s) that cited no supplied evidence."
+            )
+        if warnings:
+            update["warnings"] = warnings
         return update
 
     def critic(state: ResearchState) -> dict:
         result = model.critique(
             state["request"],
             state.get("findings", []),
-            evidence_index.query(state["request"].topic, state["run_id"]),
+            evidence_index.query(
+                " ".join(
+                    [
+                        state["request"].topic,
+                        *state["request"].constraints.aspects,
+                        *state.get("refinement_focus", []),
+                    ]
+                ),
+                state["run_id"],
+                limit=budget_for_depth(state["request"].depth).retrieval_top_k,
+            ),
         )
-        iteration = state.get("refinement_iterations", 0) + (
-            1 if result.decision == "revise" else 0
+        current = state.get("refinement_iterations", 0)
+        will_refine = (
+            result.decision == "revise" and current < state["request"].max_refinements
         )
+        focus = list(
+            dict.fromkeys(
+                [*result.missing_aspects, *result.issues, *result.unsupported_claims]
+            )
+        )[:5]
+        if will_refine and not focus:
+            focus = [
+                "Find additional evidence that addresses the Critic's coverage "
+                "or support concerns."
+            ]
         return {
             "critic": result,
-            "refinement_iterations": iteration,
-            "refinement_requested": result.decision == "revise",
+            "refinement_requested": will_refine,
+            "refinement_focus": focus if will_refine else [],
+            "research_metadata": getattr(
+                retriever, "last_metadata", state.get("research_metadata", {})
+            ),
+            "critic_passes": state.get("critic_passes", 0) + 1,
         }
 
     def branch_organizer(state: ResearchState, branch: BranchContext) -> dict:
@@ -172,8 +255,7 @@ def build_graph(
     def route(state: ResearchState) -> str:
         if (
             state.get("refinement_requested")
-            and state.get("refinement_iterations", 0)
-            <= state["request"].max_refinements
+            and state.get("refinement_iterations", 0) < state["request"].max_refinements
         ):
             return "researcher"
         return "organizer"
@@ -205,6 +287,7 @@ def run_workflow(
             "run_id": run_id or str(uuid4()),
             "request": request,
             "refinement_iterations": 0,
+            "refinement_focus": [],
             "warnings": [],
         }
     )
@@ -223,6 +306,7 @@ def stream_workflow(
             "run_id": run_id or str(uuid4()),
             "request": request,
             "refinement_iterations": 0,
+            "refinement_focus": [],
             "warnings": [],
         },
         stream_mode="values",
@@ -244,6 +328,7 @@ def run_branch_expansion(
             "request": request,
             "branch": branch,
             "refinement_iterations": 0,
+            "refinement_focus": [],
             "warnings": [],
             "added_node_ids": [],
             "branch_web_research": False,

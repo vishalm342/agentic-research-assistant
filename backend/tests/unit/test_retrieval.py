@@ -77,3 +77,90 @@ def test_search_fallback_and_scrape_failure(monkeypatch):
     assert len(evidence) == 1
     assert any("Primary search failed" in warning for warning in warnings)
     assert any("Could not retrieve" in warning for warning in warnings)
+
+
+def test_chunker_caps_chunks_per_source():
+    source = normalize_hits([SearchHit("https://example.com/long", "Long")])[0]
+    source.content = "word " * 4000  # 20k chars -> ~29 chunks uncapped
+    capped = EvidenceChunker(max_chunks=10).chunk(source, "run-1")
+    assert [item.chunk_index for item in capped] == list(range(10))
+    assert len(EvidenceChunker().chunk(source, "run-1")) > 10
+
+
+def test_retrieval_service_uses_configured_chunk_cap(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "max_chunks_per_source", 3)
+    service = RetrievalService(primary=None, fallback=None)
+    assert service.chunker.max_chunks == 3
+
+
+def test_depth_budgets_are_distinct():
+    from app.core.research_budget import budget_for_depth
+
+    shallow, medium, deep = (budget_for_depth(x) for x in ("shallow", "medium", "deep"))
+    assert shallow.sources < medium.sources < deep.sources
+    assert shallow.passages < medium.passages < deep.passages
+    assert shallow.retrieval_top_k < medium.retrieval_top_k < deep.retrieval_top_k
+
+
+def test_domain_and_known_date_constraints_filter_results_and_focus_query(monkeypatch):
+    from app.retrieval.service import RetrievalService
+
+    captured = []
+
+    class Primary:
+        supports_domain_filter = False
+
+        def search(self, query, request):
+            captured.append(query)
+            return [
+                SearchHit("https://arxiv.org/paper", "paper", "", "2025-04-01"),
+                SearchHit("https://www.arxiv.org/other", "subdomain", "", "2025-04-01"),
+                SearchHit("https://example.org/outside", "outside", "", "2025-04-01"),
+                SearchHit("https://arxiv.org/unknown", "unknown", ""),
+            ]
+
+    class Fallback:
+        def search(self, query, request):
+            return []
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def get(self, url):
+            class Response:
+                text = "<p>Evidence passage with enough readable text for the test.</p>"
+
+                def raise_for_status(self):
+                    pass
+
+            return Response()
+
+    monkeypatch.setattr("app.retrieval.service.httpx.Client", Client)
+    service = RetrievalService(Primary(), Fallback())
+    request = ResearchRequest(
+        topic="retrieval research",
+        constraints={
+            "domains": ["arxiv.org"],
+            "start_date": "2025-01-01",
+            "end_date": "2025-12-31",
+            "aspects": ["latency"],
+        },
+    )
+    sources, _, _ = service.retrieve(
+        request, "run", research_focus=["critic asks for evaluation"]
+    )
+    assert len(sources) == 2
+    assert all("arxiv.org" in str(source.url) for source in sources)
+    assert "site:arxiv.org" in captured[0]
+    assert "critic asks for evaluation" in captured[0]
+    assert service.last_metadata["unknown_date_excluded"] == 1
+    assert service.last_metadata["domain_excluded"] == 1
