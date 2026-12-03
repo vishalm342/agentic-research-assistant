@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 from datetime import date
+from email.utils import parsedate_to_datetime
 from typing import Protocol
 from urllib.parse import urldefrag, urlsplit, urlunsplit
 
@@ -19,6 +20,29 @@ from app.workflow.progress import report
 
 class SearchError(RuntimeError):
     pass
+
+
+class NoEvidenceError(RuntimeError):
+    """A research run retrieved no usable evidence; its message is user-safe."""
+
+
+def published_day(value: str | None) -> date | None:
+    """Parse a provider publication date (ISO 8601 or RFC 1123), else None.
+
+    Tavily returns dates such as ``Thu, 31 Aug 2023 00:00:00 GMT``; other
+    providers return ISO strings such as ``2025-04-01T12:00:00Z``.
+    """
+    text = (value or "").strip()
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        pass
+    try:
+        return parsedate_to_datetime(text).date()
+    except (TypeError, ValueError, IndexError):
+        return None
 
 
 @dataclass
@@ -177,6 +201,7 @@ class RetrievalService:
                 hits = self.fallback.search(query, request)
             except Exception as exc:
                 raise SearchError(f"Search providers failed: {exc}") from exc
+        search_results = len(hits)
         domain_excluded = date_excluded = unknown_date_excluded = 0
         filtered_hits = []
         for hit in hits:
@@ -189,9 +214,8 @@ class RetrievalService:
                 domain_excluded += 1
                 continue
             if constraints.start_date or constraints.end_date:
-                try:
-                    published = date.fromisoformat((hit.published_date or "")[:10])
-                except ValueError:
+                published = published_day(hit.published_date)
+                if published is None:
                     unknown_date_excluded += 1
                     continue
                 if (constraints.start_date and published < constraints.start_date) or (
@@ -214,6 +238,7 @@ class RetrievalService:
             "depth": request.depth,
             "budget": budget.__dict__,
             "provider_used": provider_used,
+            "search_results": search_results,
             "domain_filter": (
                 "provider_restriction_and_strict_postfilter"
                 if provider_used == "primary"
