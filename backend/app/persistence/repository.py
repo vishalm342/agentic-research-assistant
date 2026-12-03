@@ -13,6 +13,10 @@ from app.persistence.models import ResearchSession, SessionStatus
 _JSON_DATETIME = TypeAdapter(datetime)
 
 
+def _now_json() -> str:
+    return _JSON_DATETIME.dump_python(datetime.now(timezone.utc), mode="json")
+
+
 class PersistenceError(RuntimeError):
     """Base error intentionally safe to expose without connection details."""
 
@@ -42,7 +46,20 @@ class SessionRepository(Protocol):
         """Atomically set ``new`` only if the stored status is ``expected``."""
         ...
 
+    async def set_title(self, session_id: str, title: str | None) -> bool:
+        """Rename a session; ``update`` never overwrites the title."""
+        ...
+
+    async def delete(self, session_id: str) -> bool: ...
+
+    async def mark_interrupted(self) -> int:
+        """Repair sessions orphaned by a process restart; returns the count."""
+        ...
+
     async def close(self) -> None: ...
+
+
+INTERRUPTED_ERROR = "Interrupted: the server restarted before this run finished"
 
 
 class UnavailableSessionRepository:
@@ -67,6 +84,15 @@ class UnavailableSessionRepository:
     async def transition_status(
         self, session_id: str, expected: SessionStatus, new: SessionStatus
     ) -> bool:
+        raise PersistenceUnavailable(self.reason)
+
+    async def set_title(self, session_id: str, title: str | None) -> bool:
+        raise PersistenceUnavailable(self.reason)
+
+    async def delete(self, session_id: str) -> bool:
+        raise PersistenceUnavailable(self.reason)
+
+    async def mark_interrupted(self) -> int:
         raise PersistenceUnavailable(self.reason)
 
     async def close(self) -> None:
@@ -94,9 +120,10 @@ class InMemorySessionRepository:
         if session.session_id not in self._sessions:
             raise SessionNotFound("Research session was not found")
         session.updated_at = datetime.now(timezone.utc)
-        self._sessions[session.session_id] = ResearchSession.model_validate(
-            session.model_dump()
-        )
+        stored = ResearchSession.model_validate(session.model_dump())
+        stored.title = self._sessions[session.session_id].title
+        self._sessions[session.session_id] = stored
+        session.title = stored.title
         return await self.get(session.session_id)  # type: ignore[return-value]
 
     async def get(self, session_id: str) -> ResearchSession | None:
@@ -122,6 +149,34 @@ class InMemorySessionRepository:
             update={"status": new, "updated_at": datetime.now(timezone.utc)}
         )
         return True
+
+    async def set_title(self, session_id: str, title: str | None) -> bool:
+        session = self._sessions.get(session_id)
+        if session is None:
+            return False
+        self._sessions[session_id] = session.model_copy(
+            update={"title": title, "updated_at": datetime.now(timezone.utc)}
+        )
+        return True
+
+    async def delete(self, session_id: str) -> bool:
+        return self._sessions.pop(session_id, None) is not None
+
+    async def mark_interrupted(self) -> int:
+        count = 0
+        now = datetime.now(timezone.utc)
+        for session_id, session in list(self._sessions.items()):
+            if session.status in ("created", "running"):
+                update = {"status": "failed", "errors": [INTERRUPTED_ERROR]}
+            elif session.status == "expanding":
+                update = {"status": "completed"}  # the previous tree is intact
+            else:
+                continue
+            self._sessions[session_id] = session.model_copy(
+                update={**update, "updated_at": now}
+            )
+            count += 1
+        return count
 
     async def close(self) -> None:
         return None
@@ -169,6 +224,7 @@ class MongoResearchSessionRepository:
         try:
             document = session.as_mongo()
             document.pop("session_id", None)
+            document.pop("title", None)  # owned by set_title (rename)
             result = await self.collection.update_one(
                 {"_id": session.session_id}, {"$set": document}, upsert=False
             )
@@ -224,6 +280,46 @@ class MongoResearchSessionRepository:
             return result.modified_count == 1
         except Exception as exc:
             raise PersistenceUnavailable("Could not update session status") from exc
+
+    async def set_title(self, session_id: str, title: str | None) -> bool:
+        try:
+            result = await self.collection.update_one(
+                {"_id": session_id},
+                {"$set": {"title": title, "updated_at": _now_json()}},
+            )
+            return result.matched_count == 1
+        except Exception as exc:
+            raise PersistenceUnavailable("Could not rename research session") from exc
+
+    async def delete(self, session_id: str) -> bool:
+        try:
+            result = await self.collection.delete_one({"_id": session_id})
+            return result.deleted_count == 1
+        except Exception as exc:
+            raise PersistenceUnavailable("Could not delete research session") from exc
+
+    async def mark_interrupted(self) -> int:
+        try:
+            now = _now_json()
+            failed = await self.collection.update_many(
+                {"status": {"$in": ["created", "running"]}},
+                {
+                    "$set": {
+                        "status": "failed",
+                        "errors": [INTERRUPTED_ERROR],
+                        "updated_at": now,
+                    }
+                },
+            )
+            released = await self.collection.update_many(
+                {"status": "expanding"},
+                {"$set": {"status": "completed", "updated_at": now}},
+            )
+            return failed.modified_count + released.modified_count
+        except Exception as exc:
+            raise PersistenceUnavailable(
+                "Could not repair interrupted sessions"
+            ) from exc
 
     async def close(self) -> None:
         self.client.close()

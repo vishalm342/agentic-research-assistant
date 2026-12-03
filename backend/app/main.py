@@ -1,5 +1,6 @@
 """FastAPI application entry point for Arbor."""
 
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -10,12 +11,23 @@ from app.core.config import settings
 from app.persistence.repository import PersistenceError
 from app.persistence.runtime import close_repository, get_repository
 
+logger = logging.getLogger(__name__)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Check persistence at startup without making unavailable Mongo fatal."""
+    """Check persistence at startup without making unavailable Mongo fatal.
+
+    Research runs live in this process. Any session still marked running or
+    expanding at startup was orphaned by a restart (e.g. ``--reload``), so it
+    is repaired instead of showing as in progress forever.
+    """
     try:
-        await get_repository().ping()
+        repository = get_repository()
+        await repository.ping()
+        repaired = await repository.mark_interrupted()
+        if repaired:
+            logger.warning("Marked %d interrupted research session(s)", repaired)
     except PersistenceError:
         # The process remains live; /ready exposes the unavailable dependency.
         pass
