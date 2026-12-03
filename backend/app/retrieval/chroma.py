@@ -2,15 +2,40 @@
 
 from __future__ import annotations
 
+import hashlib
+import logging
 import math
+import re
 from typing import Any, Protocol
 
 from app.contracts import EvidenceChunk
 from app.retrieval.embeddings import EmbeddingProvider, validate_vector
+from app.workflow.progress import report
+
+logger = logging.getLogger(__name__)
+
+
+def content_hash(model_key: str, text: str) -> str:
+    """Fingerprint of (embedding model, exact chunk text).
+
+    The same text embedded by the same model yields the same vector, so a
+    matching fingerprint lets a later run reuse the stored vector. Any change to
+    the text or the model produces a different fingerprint.
+    """
+    return hashlib.sha256(f"{model_key}\x00{text}".encode()).hexdigest()
 
 
 class EvidenceIndexError(RuntimeError):
     pass
+
+
+def versioned_collection_name(
+    base_name: str, provider: str, model: str, dimensions: int
+) -> str:
+    """Keep vectors from different embedding spaces in separate collections."""
+    model_slug = re.sub(r"[^a-zA-Z0-9]+", "_", model).strip("_").lower()
+    provider_slug = re.sub(r"[^a-zA-Z0-9]+", "_", provider).strip("_").lower()
+    return f"{base_name}__{provider_slug}_{model_slug}__{dimensions}d"
 
 
 class EvidenceIndex(Protocol):
@@ -39,22 +64,110 @@ class ChromaEvidenceIndex:
             ) from exc
         try:
             client = chromadb.PersistentClient(path=path)
-            self.collection = client.get_or_create_collection(name=collection_name)
+            metadata = self._embedding_metadata()
+            self.collection = client.get_or_create_collection(
+                name=collection_name, metadata=metadata
+            )
+            self._validate_collection_metadata()
         except Exception as exc:
             raise EvidenceIndexError(f"Could not open Chroma store: {exc}") from exc
+
+    def _embedding_metadata(self) -> dict[str, str | int]:
+        return {
+            "embedding_provider": str(
+                getattr(self.embedding_provider, "provider", "custom")
+            ),
+            "embedding_model": str(
+                getattr(
+                    self.embedding_provider,
+                    "model",
+                    type(self.embedding_provider).__name__,
+                )
+            ),
+            "embedding_dimensions": int(
+                getattr(self.embedding_provider, "dimensions", 0) or 0
+            ),
+        }
+
+    def _validate_collection_metadata(self) -> None:
+        metadata = self.collection.metadata or {}
+        expected = self._embedding_metadata()
+        if any(metadata.get(key) != value for key, value in expected.items()):
+            if self.collection.count() > 0:
+                raise EvidenceIndexError(
+                    "Chroma collection has missing or incompatible embedding metadata; "
+                    "use a new embedding-versioned collection or migrate its "
+                    "stored chunks"
+                )
+            self.collection.modify(metadata=expected)
+
+    def _model_key(self) -> str:
+        provider = self.embedding_provider
+        name = getattr(provider, "model", None) or type(provider).__name__
+        return (
+            f"{getattr(provider, 'provider', 'custom')}|{name}|"
+            f"{getattr(provider, 'dimensions', None)}"
+        )
+
+    def _cached_vectors(self, hashes: set[str]) -> dict[str, list[float]]:
+        """Vectors already stored for these fingerprints (any run)."""
+        if not hashes:
+            return {}
+        try:
+            result = self.collection.get(
+                where={"content_hash": {"$in": sorted(hashes)}},
+                include=["embeddings", "metadatas"],
+            )
+        except Exception:
+            # The cache is only an optimisation; fall back to embedding.
+            logger.warning("Embedding cache lookup failed; embedding all chunks")
+            return {}
+        embeddings = result.get("embeddings")
+        metadatas = result.get("metadatas")
+        if embeddings is None or metadatas is None:
+            return {}
+        dimensions = getattr(self.embedding_provider, "dimensions", None)
+        cached: dict[str, list[float]] = {}
+        for vector, metadata in zip(embeddings, metadatas):
+            key = (metadata or {}).get("content_hash")
+            if not key or key in cached or vector is None:
+                continue
+            try:
+                cached[key] = validate_vector(
+                    [float(value) for value in vector], dimensions
+                )
+            except Exception:
+                continue  # unusable stored vector: embed this chunk again
+        return cached
 
     def upsert(self, chunks: list[EvidenceChunk]) -> None:
         if not chunks:
             return
         try:
-            vectors = self.embedding_provider.embed_documents(chunks)
-            if len(vectors) != len(chunks):
+            model_key = self._model_key()
+            hashes = [content_hash(model_key, chunk.text) for chunk in chunks]
+            cached = self._cached_vectors(set(hashes))
+            missing = [c for c, h in zip(chunks, hashes) if h not in cached]
+            reused = len(chunks) - len(missing)
+            if reused:
+                report("cache", reused=reused, total=len(chunks))
+            fresh = self.embedding_provider.embed_documents(missing) if missing else []
+            if len(fresh) != len(missing):
                 raise EvidenceIndexError("Embedding count does not match chunk count")
+            dimensions = getattr(self.embedding_provider, "dimensions", None)
+            fresh = [validate_vector(vector, dimensions) for vector in fresh]
+            new_vectors = iter(fresh)
+            vectors = [cached[h] if h in cached else next(new_vectors) for h in hashes]
             self.collection.upsert(
-                ids=[chunk.evidence_id for chunk in chunks],
+                # Run-scoped ids: a later run indexing the same page never
+                # overwrites another session's chunks.
+                ids=[f"{chunk.run_id}:{chunk.evidence_id}" for chunk in chunks],
                 embeddings=vectors,
                 documents=[chunk.text for chunk in chunks],
-                metadatas=[self._metadata(chunk) for chunk in chunks],
+                metadatas=[
+                    {**self._metadata(chunk), "content_hash": h}
+                    for chunk, h in zip(chunks, hashes)
+                ],
             )
         except EvidenceIndexError:
             raise
@@ -67,7 +180,10 @@ class ChromaEvidenceIndex:
         if limit <= 0:
             return []
         try:
-            query_vector = validate_vector(self.embedding_provider.embed_query(query))
+            query_vector = validate_vector(
+                self.embedding_provider.embed_query(query),
+                getattr(self.embedding_provider, "dimensions", None),
+            )
             result = self.collection.query(
                 query_embeddings=[query_vector],
                 n_results=limit,
@@ -76,20 +192,23 @@ class ChromaEvidenceIndex:
             ids = (result.get("ids") or [[]])[0]
             documents = (result.get("documents") or [[]])[0]
             metadatas = (result.get("metadatas") or [[]])[0]
-            return [
-                EvidenceChunk(
-                    evidence_id=chunk_id,
-                    text=document,
-                    **metadata,
+            chunks = []
+            for chunk_id, document, metadata in zip(ids, documents, metadatas):
+                fields = dict(metadata)
+                fields.pop("content_hash", None)
+                # Older rows used the bare evidence id as the Chroma id.
+                evidence_id = fields.pop("evidence_id", chunk_id)
+                chunks.append(
+                    EvidenceChunk(evidence_id=evidence_id, text=document, **fields)
                 )
-                for chunk_id, document, metadata in zip(ids, documents, metadatas)
-            ]
+            return chunks
         except Exception as exc:
             raise EvidenceIndexError(f"Could not query Chroma: {exc}") from exc
 
     @staticmethod
     def _metadata(chunk: EvidenceChunk) -> dict[str, str | int]:
         metadata: dict[str, str | int] = {
+            "evidence_id": chunk.evidence_id,
             "source_id": chunk.source_id,
             "source_url": str(chunk.source_url),
             "source_title": chunk.source_title,
@@ -103,6 +222,20 @@ class ChromaEvidenceIndex:
         return metadata
 
 
+def delete_run_evidence(path: str, collection_name: str, run_id: str) -> None:
+    """Remove every indexed chunk of one research run (no embeddings needed)."""
+    try:
+        import chromadb
+    except ImportError as exc:
+        raise EvidenceIndexError("Chroma is not installed") from exc
+    try:
+        client = chromadb.PersistentClient(path=path)
+        collection = client.get_or_create_collection(name=collection_name)
+        collection.delete(where={"run_id": run_id})
+    except Exception as exc:
+        raise EvidenceIndexError(f"Could not delete run evidence: {exc}") from exc
+
+
 class InMemoryEvidenceIndex(ChromaEvidenceIndex):
     """Deterministic local test adapter with cosine similarity and run filters."""
 
@@ -114,11 +247,18 @@ class InMemoryEvidenceIndex(ChromaEvidenceIndex):
         vectors = self.embedding_provider.embed_documents(chunks)
         if len(vectors) != len(chunks):
             raise EvidenceIndexError("Embedding count does not match chunk count")
+        dimensions = getattr(self.embedding_provider, "dimensions", None)
         for chunk, vector in zip(chunks, vectors):
-            self._rows[chunk.evidence_id] = (chunk, validate_vector(vector))
+            self._rows[f"{chunk.run_id}:{chunk.evidence_id}"] = (
+                chunk,
+                validate_vector(vector, dimensions),
+            )
 
     def query(self, query: str, run_id: str, limit: int = 8) -> list[EvidenceChunk]:
-        query_vector = validate_vector(self.embedding_provider.embed_query(query))
+        query_vector = validate_vector(
+            self.embedding_provider.embed_query(query),
+            getattr(self.embedding_provider, "dimensions", None),
+        )
         scored = []
         for chunk, vector in self._rows.values():
             if chunk.run_id != run_id:

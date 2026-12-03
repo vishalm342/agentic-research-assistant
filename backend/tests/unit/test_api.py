@@ -20,14 +20,21 @@ def _stream_states(tree):
     critic = CriticResult(decision="accept", evidence_coverage=0.8, source_quality=0.9)
     return iter(
         [
-            {"sources": [], "evidence": [], "warnings": []},
-            {"sources": [], "evidence": [], "findings": ["finding"]},
+            {"sources": [], "evidence": [], "warnings": [], "research_passes": 1},
+            {
+                "sources": [],
+                "evidence": [],
+                "findings": ["finding"],
+                "synthesis_passes": 1,
+            },
             {
                 "sources": [],
                 "evidence": [],
                 "findings": [],
                 "critic": critic,
                 "refinement_iterations": 0,
+                "critic_passes": 1,
+                "refinement_requested": False,
             },
             {"critic": critic, "tree": tree, "findings": []},
         ]
@@ -35,7 +42,11 @@ def _stream_states(tree):
 
 
 def _event_names(body: str):
-    return [line.removeprefix("event: ") for line in body.splitlines() if line.startswith("event:")]
+    return [
+        line.removeprefix("event: ")
+        for line in body.splitlines()
+        if line.startswith("event:")
+    ]
 
 
 def _event_payloads(body: str):
@@ -44,6 +55,27 @@ def _event_payloads(body: str):
         for line in body.splitlines()
         if line.startswith("data:")
     ]
+
+
+@pytest.mark.asyncio
+async def test_research_contract_accepts_functional_scope_controls():
+    from app.contracts import ResearchRequest
+
+    request = ResearchRequest.model_validate(
+        {
+            "topic": "valid topic",
+            "depth": "deep",
+            "max_refinements": 3,
+            "constraints": {
+                "domains": ["arxiv.org"],
+                "sources": ["peer reviewed"],
+                "start_date": "2025-01-01",
+                "end_date": "2025-12-31",
+            },
+        }
+    )
+    assert request.depth == "deep"
+    assert request.constraints.domains == ["arxiv.org"]
 
 
 @pytest.mark.asyncio
@@ -72,11 +104,7 @@ async def test_research_returns_validated_result(monkeypatch):
     )
     monkeypatch.setattr(research_route.settings, "llm_model", "test-model")
     monkeypatch.setattr(research_route.settings, "llm_api_key", "test-key")
-    monkeypatch.setenv("ARBOR_EMBEDDING_MODEL", "test-embedding")
-    monkeypatch.setenv("ARBOR_EMBEDDING_API_KEY", "test-key")
-    monkeypatch.setattr(
-        research_route, "ChromaEvidenceIndex", lambda *args, **kwargs: object()
-    )
+    monkeypatch.setattr(research_route, "_embedding_index", lambda: object())
     monkeypatch.setattr(
         research_route,
         "run_workflow",
@@ -91,6 +119,10 @@ async def test_research_returns_validated_result(monkeypatch):
             "tree": tree,
             "refinement_iterations": 0,
             "warnings": [],
+            "research_metadata": {
+                "provider_used": "tavily",
+                "domain_filter": "not_requested",
+            },
         },
     )
     monkeypatch.setattr(research_route, "get_repository", lambda: repository)
@@ -102,6 +134,7 @@ async def test_research_returns_validated_result(monkeypatch):
     stored_rows = await repository.list(limit=10, offset=0)
     assert len(stored_rows) == 1
     assert stored_rows[0].status == "completed"
+    assert stored_rows[0].research_metadata["provider_used"] == "tavily"
 
 
 @pytest.mark.asyncio
@@ -137,12 +170,16 @@ async def test_research_stream_orders_events_and_persists_final_tree(monkeypatch
     monkeypatch.setattr(research_route.settings, "llm_model", "test-model")
     monkeypatch.setattr(research_route.settings, "llm_api_key", "test-key")
     monkeypatch.setattr(research_route, "get_repository", lambda: repository)
-    monkeypatch.setattr(research_route, "ChromaEvidenceIndex", lambda *a, **k: object())
-    monkeypatch.setattr(research_route, "stream_workflow", lambda *a, **k: _stream_states(tree))
+    monkeypatch.setattr(research_route, "_embedding_index", lambda: object())
+    monkeypatch.setattr(
+        research_route, "stream_workflow", lambda *a, **k: _stream_states(tree)
+    )
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.post("/api/research/stream", json={"topic": "stream topic"})
+        response = await client.post(
+            "/api/research/stream", json={"topic": "stream topic"}
+        )
 
     names = _event_names(response.text)
     assert response.status_code == 200
@@ -170,7 +207,7 @@ async def test_research_stream_failure_is_safe_and_persists_failed_session(monke
     monkeypatch.setattr(research_route.settings, "llm_model", "test-model")
     monkeypatch.setattr(research_route.settings, "llm_api_key", "test-key")
     monkeypatch.setattr(research_route, "get_repository", lambda: repository)
-    monkeypatch.setattr(research_route, "ChromaEvidenceIndex", lambda *a, **k: object())
+    monkeypatch.setattr(research_route, "_embedding_index", lambda: object())
 
     def failing_stream(*args, **kwargs):
         raise RuntimeError("provider secret must not escape")
@@ -178,7 +215,9 @@ async def test_research_stream_failure_is_safe_and_persists_failed_session(monke
     monkeypatch.setattr(research_route, "stream_workflow", failing_stream)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        response = await client.post("/api/research/stream", json={"topic": "stream topic"})
+        response = await client.post(
+            "/api/research/stream", json={"topic": "stream topic"}
+        )
 
     assert response.status_code == 200
     assert _event_names(response.text) == ["session_started", "failed"]
@@ -230,11 +269,7 @@ async def test_research_workflow_does_not_block_event_loop(monkeypatch):
 
     monkeypatch.setattr(research_route.settings, "llm_model", "test-model")
     monkeypatch.setattr(research_route.settings, "llm_api_key", "test-key")
-    monkeypatch.setenv("ARBOR_EMBEDDING_MODEL", "test-embedding")
-    monkeypatch.setenv("ARBOR_EMBEDDING_API_KEY", "test-key")
-    monkeypatch.setattr(
-        research_route, "ChromaEvidenceIndex", lambda *args, **kwargs: object()
-    )
+    monkeypatch.setattr(research_route, "_embedding_index", lambda: object())
     monkeypatch.setattr(research_route, "run_workflow", slow_workflow)
     repository = InMemorySessionRepository()
     monkeypatch.setattr(research_route, "get_repository", lambda: repository)
