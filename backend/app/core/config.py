@@ -1,7 +1,11 @@
 """Centralized environment-backed application settings."""
 
+from typing import Literal
+
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+VOYAGE_EMBEDDINGS_BASE_URL = "https://api.voyageai.com/v1"
 
 
 class Settings(BaseSettings):
@@ -35,22 +39,25 @@ class Settings(BaseSettings):
         default=None,
         validation_alias=AliasChoices("TAVILY_API_KEY", "ARBOR_TAVILY_API_KEY"),
     )
-    embedding_base_url: str = Field(
-        default="https://api.openai.com/v1",
-        validation_alias=AliasChoices("ARBOR_EMBEDDING_BASE_URL", "EMBEDDING_BASE_URL"),
+    embedding_provider: Literal["voyage"] = Field(
+        default="voyage",
+        validation_alias=AliasChoices("ARBOR_EMBEDDING_PROVIDER"),
     )
-    embedding_model: str | None = Field(
-        default=None,
-        validation_alias=AliasChoices("ARBOR_EMBEDDING_MODEL", "EMBEDDING_MODEL"),
+    embedding_model: str = Field(
+        default="voyage-4-lite",
+        validation_alias=AliasChoices("ARBOR_EMBEDDING_MODEL"),
     )
     embedding_api_key: str | None = Field(
         default=None,
-        validation_alias=AliasChoices("ARBOR_EMBEDDING_API_KEY", "EMBEDDING_API_KEY"),
-    )
-    embedding_dimensions: int | None = Field(
-        default=None,
         validation_alias=AliasChoices(
-            "ARBOR_EMBEDDING_DIMENSIONS", "EMBEDDING_DIMENSIONS"
+            "ARBOR_EMBEDDING_API_KEY", "VOYAGE_API_KEY"
+        ),
+    )
+    embedding_dimensions: int = Field(
+        default=1024,
+        gt=0,
+        validation_alias=AliasChoices(
+            "ARBOR_EMBEDDING_DIMENSIONS"
         ),
     )
     embedding_timeout_seconds: float = Field(
@@ -61,10 +68,18 @@ class Settings(BaseSettings):
         ),
     )
     embedding_batch_size: int = Field(
-        default=8,
+        default=32,
         ge=1,
         validation_alias=AliasChoices(
             "ARBOR_EMBEDDING_BATCH_SIZE", "EMBEDDING_BATCH_SIZE"
+        ),
+    )
+    # Bound per-source indexing volume and hosted embedding cost.
+    max_chunks_per_source: int = Field(
+        default=10,
+        ge=1,
+        validation_alias=AliasChoices(
+            "ARBOR_MAX_CHUNKS_PER_SOURCE", "MAX_CHUNKS_PER_SOURCE"
         ),
     )
     evidence_chunk_size: int = 800

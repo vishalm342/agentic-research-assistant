@@ -126,6 +126,7 @@ export interface ResearchSession {
   errors: string[]
   expansions: BranchExpansionRecord[]
   completion_metadata: Record<string, string | number | boolean>
+  research_metadata: Record<string, unknown>
 }
 
 export interface BranchExpansionRequest {
@@ -151,11 +152,11 @@ export type StreamEvent =
   | { event_type: 'session_started'; data: { session_id: string } }
   | {
       event_type: 'research_progress'
-      data: { session_id: string; source_count: number; evidence_count: number }
+      data: { session_id: string; source_count: number; evidence_count: number; pass?: number; depth?: Depth }
     }
   | {
       event_type: 'synthesis_progress'
-      data: { session_id: string; finding_count: number }
+      data: { session_id: string; finding_count: number; pass?: number }
     }
   | {
       event_type: 'critic_progress'
@@ -163,6 +164,9 @@ export type StreamEvent =
         session_id: string
         decision: 'accept' | 'revise'
         refinement_iterations: number
+        pass?: number
+        will_refine?: boolean
+        focus?: string[]
       }
     }
   | { event_type: 'tree_update'; data: { session_id: string; tree: KnowledgeTree } }

@@ -111,6 +111,7 @@ export function Composer({ initialTopic }: { initialTopic?: string }) {
   const [startDate, setStartDate] = useState('')
   const [endDate, setEndDate] = useState('')
   const [refinements, setRefinements] = useState(1)
+  const refinementCap = { shallow: 1, medium: 2, deep: 3 }[depth]
   const [touched, setTouched] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
@@ -209,40 +210,43 @@ export function Composer({ initialTopic }: { initialTopic?: string }) {
                     key={value}
                     role="radio"
                     aria-checked={depth === value}
-                    disabled
-                    onClick={() => setDepth(value)}
+                    onClick={() => {
+                      setDepth(value)
+                      setRefinements(Math.min(refinements, { shallow: 1, medium: 2, deep: 3 }[value]))
+                    }}
                   >
                     {value[0].toUpperCase() + value.slice(1)}
                   </button>
                 ))}
               </div>
-              <span className="field-hint">Depth selection is unsupported; all runs use the same workflow.</span>
+              <span className="field-hint depth-hint">Depth changes the source, evidence, and retrieval budgets.</span>
               <span className="counter" id="topic-help">
                 {trimmed.length}/500
               </span>
             </div>
-            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-              {canGoBack && (
-                <button type="button" className="btn btn-ghost" onClick={closeComposer}>
-                  Back to session
-                </button>
-              )}
-              <button type="submit" className="btn btn-primary" disabled={submitting}>
-                {submitting ? (
-                  <>
-                    <Spinner small /> Starting…
-                  </>
-                ) : (
-                  <>
-                    Start research
-                    <kbd style={{ color: 'inherit', borderColor: 'rgba(5,33,25,.35)' }}>
-                      <CornerDownLeft size={10} />
-                    </kbd>
-                  </>
-                )}
-              </button>
-            </div>
           </div>
+        </div>
+
+        <div className="composer-actions">
+          {canGoBack && (
+            <button type="button" className="btn btn-secondary" onClick={closeComposer}>
+              Back to session
+            </button>
+          )}
+          <button type="submit" className="btn btn-primary" disabled={submitting}>
+            {submitting ? (
+              <>
+                <Spinner small /> Starting…
+              </>
+            ) : (
+              <>
+                Start research
+                <kbd style={{ color: 'inherit', borderColor: 'rgba(5,33,25,.35)' }}>
+                  <CornerDownLeft size={10} />
+                </kbd>
+              </>
+            )}
+          </button>
         </div>
 
         {touched && topicError && (
@@ -287,20 +291,18 @@ export function Composer({ initialTopic }: { initialTopic?: string }) {
           <div className="refine" id="refine">
             <TagField
               label="Preferred domains"
-              hint="Unsupported: search providers do not apply domain preferences."
+              hint="Results are restricted to these domains, including subdomains."
               values={domains}
               onChange={setDomains}
               placeholder="arxiv.org, nature.com"
               validate={(v) => (DOMAIN.test(v) ? null : 'Enter a domain like example.org')}
-              disabled
             />
             <TagField
               label="Preferred sources"
-              hint="Unsupported: search providers do not filter by publication or source type."
+              hint="Used as a discovery hint; source type is not independently verified."
               values={sources}
               onChange={setSources}
               placeholder="Peer-reviewed papers"
-              disabled
             />
             <div className="field">
               <span className="field-label" id="range-label">
@@ -314,7 +316,6 @@ export function Composer({ initialTopic }: { initialTopic?: string }) {
                   value={startDate}
                   max={endDate || undefined}
                   onChange={(e) => setStartDate(e.target.value)}
-                  disabled
                 />
                 <span>–</span>
                 <input
@@ -324,7 +325,6 @@ export function Composer({ initialTopic }: { initialTopic?: string }) {
                   value={endDate}
                   min={startDate || undefined}
                   onChange={(e) => setEndDate(e.target.value)}
-                  disabled
                 />
               </div>
               {dateError ? (
@@ -333,7 +333,7 @@ export function Composer({ initialTopic }: { initialTopic?: string }) {
                   {dateError}
                 </span>
               ) : (
-                <span className="field-hint">Unsupported: current search providers do not apply date ranges.</span>
+                <span className="field-hint">Only results with a known publication date inside this range are kept.</span>
               )}
             </div>
             <TagField
@@ -355,6 +355,7 @@ export function Composer({ initialTopic }: { initialTopic?: string }) {
                       key={n}
                       role="radio"
                       aria-checked={refinements === n}
+                      disabled={n > refinementCap}
                       onClick={() => setRefinements(n)}
                     >
                       {n}
@@ -362,7 +363,7 @@ export function Composer({ initialTopic }: { initialTopic?: string }) {
                   ))}
                 </div>
                 <span className="field-hint">
-                  Maximum times the critic can send research back for another pass.
+                  Up to {refinementCap} extra Critic-directed research {refinementCap === 1 ? 'pass' : 'passes'} at this depth.
                 </span>
               </div>
             </div>

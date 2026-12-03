@@ -76,3 +76,39 @@ def test_graph_refines_once_then_organizes_tree():
     assert retriever.calls == 2
     assert state["refinement_iterations"] == 1
     assert state["tree"].root.children[0].citations[0].source_id == "s1"
+
+
+def test_critic_feedback_guides_one_real_additional_research_pass():
+    class FocusRetriever(FakeRetriever):
+        def __init__(self):
+            super().__init__()
+            self.focuses = []
+
+        def retrieve(self, request, run_id, research_focus=None):
+            self.focuses.append(research_focus or [])
+            return super().retrieve(request, run_id)
+
+    class FocusModel(FakeModel):
+        def critique(self, request, findings, evidence):
+            result = next(self.critiques)
+            if result == "revise":
+                return CriticResult(
+                    decision="revise",
+                    evidence_coverage=0.5,
+                    source_quality=0.8,
+                    missing_aspects=["compare retrieval latency"],
+                )
+            return CriticResult(
+                decision="accept", evidence_coverage=1, source_quality=1
+            )
+
+    retriever = FocusRetriever()
+    state = run_workflow(
+        ResearchRequest(topic="test topic", max_refinements=1),
+        retriever,
+        FocusModel(),
+        FakeIndex(),
+    )
+    assert retriever.calls == 2
+    assert retriever.focuses == [[], ["compare retrieval latency"]]
+    assert state["refinement_iterations"] == 1

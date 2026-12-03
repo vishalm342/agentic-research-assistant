@@ -424,6 +424,7 @@ function provisionalSession(id: string, request: ResearchRequest): ResearchSessi
     errors: [],
     expansions: [],
     completion_metadata: {},
+    research_metadata: {},
   }
 }
 

@@ -15,7 +15,9 @@ from app.contracts import (
     SourceRecord,
 )
 
-SessionStatus = Literal["created", "running", "completed", "failed", "expanding"]
+SessionStatus = Literal[
+    "created", "running", "completed", "failed", "expanding", "cancelled"
+]
 ExpansionStatus = Literal["completed", "no_new_findings", "failed"]
 
 
@@ -41,6 +43,8 @@ class ResearchSession(BaseModel):
 
     session_id: str = Field(min_length=1)
     request: ResearchRequest
+    # Optional display name set by the user; the research topic stays unchanged.
+    title: str | None = Field(default=None, max_length=200)
     status: SessionStatus = "created"
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -56,6 +60,7 @@ class ResearchSession(BaseModel):
     completion_metadata: dict[str, str | int | float | bool] = Field(
         default_factory=dict
     )
+    research_metadata: dict[str, object] = Field(default_factory=dict)
 
     def as_mongo(self) -> dict:
         """Serialize without leaking a driver-specific object into the model."""

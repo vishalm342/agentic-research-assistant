@@ -3,6 +3,8 @@
 import json
 from typing import Protocol
 
+from pydantic import ValidationError
+
 from app.contracts import (
     CriticResult,
     EvidenceChunk,
@@ -68,9 +70,15 @@ class OpenAICompatibleModel:
                 "before running research"
             )
 
-    def _call(self, system: str, payload: dict) -> dict:
+    def _call(self, system: str, payload: dict, repair: str | None = None) -> dict:
         import httpx
 
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": json.dumps(payload)},
+        ]
+        if repair:
+            messages.append({"role": "user", "content": repair})
         response = httpx.post(
             f"{self.base_url}/chat/completions",
             headers={"Authorization": f"Bearer {self.api_key}"},
@@ -78,30 +86,47 @@ class OpenAICompatibleModel:
                 "model": self.model,
                 "temperature": 0,
                 "response_format": {"type": "json_object"},
-                "messages": [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": json.dumps(payload)},
-                ],
+                "messages": messages,
             },
             timeout=60,
         )
         response.raise_for_status()
         return json.loads(response.json()["choices"][0]["message"]["content"])
 
+    def _structured(self, system: str, payload: dict, parse):
+        """Call the model and validate; on invalid output retry once with the
+        validation errors (bounded repair), then fail clearly."""
+        data = self._call(system, payload)
+        try:
+            return parse(data)
+        except (ValidationError, TypeError, ValueError) as exc:
+            repair = (
+                "Your previous reply did not match the required JSON schema: "
+                f"{str(exc)[:1500]}\nReply again with ONLY a JSON object that "
+                "follows the schema exactly."
+            )
+            return parse(self._call(system, payload, repair))
+
     def synthesize(
         self, request: ResearchRequest, evidence: list[EvidenceChunk]
     ) -> list[ResearchFinding]:
-        data = self._call(
-            "Return JSON with a findings array. Cite only supplied "
-            "evidence_ids and source_ids.",
+        def parse(data: dict) -> list[ResearchFinding]:
+            items = data.get("findings")
+            if not isinstance(items, list):
+                raise ValueError("'findings' must be a JSON array")
+            return [ResearchFinding.model_validate(item) for item in items]
+
+        return self._structured(
+            SYNTHESIZER_PROMPT,
             {
                 "topic": request.topic,
-                "evidence": [item.model_dump() for item in evidence],
+                "depth": request.depth,
+                "aspects_to_cover": request.constraints.aspects,
+                "source_preferences": request.constraints.sources,
+                "evidence": _evidence_payload(evidence),
             },
+            parse,
         )
-        return [
-            ResearchFinding.model_validate(item) for item in data.get("findings", [])
-        ]
 
     def critique(
         self,
@@ -109,13 +134,75 @@ class OpenAICompatibleModel:
         findings: list[ResearchFinding],
         evidence: list[EvidenceChunk],
     ) -> CriticResult:
-        data = self._call(
-            "Return one JSON critic object. Review evidence coverage and "
-            "unsupported claims; do not claim factual proof.",
+        return self._structured(
+            CRITIC_PROMPT,
             {
                 "topic": request.topic,
-                "findings": [item.model_dump() for item in findings],
-                "evidence": [item.model_dump() for item in evidence],
+                "depth": request.depth,
+                "aspects_to_cover": request.constraints.aspects,
+                "max_refinements": request.max_refinements,
+                "findings": [item.model_dump(mode="json") for item in findings],
+                "evidence": _evidence_payload(evidence),
             },
+            CriticResult.model_validate,
         )
-        return CriticResult.model_validate(data)
+
+
+def _evidence_payload(evidence: list[EvidenceChunk]) -> list[dict]:
+    # Only what the model needs to cite; URLs stay server-side as provenance.
+    return [
+        {
+            "evidence_id": item.evidence_id,
+            "source_id": item.source_id,
+            "source_title": item.source_title,
+            "text": item.text,
+        }
+        for item in evidence
+    ]
+
+
+SYNTHESIZER_PROMPT = """You are the Synthesizer in a research pipeline.
+Using ONLY the supplied evidence passages, write atomic, self-contained findings
+that answer the topic and explicitly cover each requested aspect when evidence
+allows. Do not use outside knowledge. Source preferences are unverified query
+hints; do not assert source authority based only on the hint.
+
+Respond with ONE JSON object with exactly this shape and these key names:
+{"findings": [
+  {"finding_id": "f1",
+   "claim": "One complete sentence stating the finding (10-1000 characters).",
+   "evidence_ids": ["<evidence_id copied exactly from the input>"],
+   "source_ids": ["<source_id of the cited passages>"],
+   "relevance_score": 0.0,
+   "confidence_score": 0.0}
+]}
+
+Rules:
+- Return 3 to 8 findings when the evidence allows; return {"findings": []} if
+  the evidence does not support any claim.
+- finding_id values are "f1", "f2", ... in order.
+- Every evidence_ids entry must be copied exactly from the input evidence, and
+  every source_ids entry must be the source_id of a cited passage.
+- relevance_score (how directly it answers the topic) and confidence_score (how
+  strongly the cited passages support it) are numbers from 0 to 1.
+- Use no other keys."""
+
+CRITIC_PROMPT = """You are the Critic in a research pipeline. Review whether the
+findings are supported by the supplied evidence and cover the topic and each
+requested aspect. When requesting revision, make missing_aspects or issues
+specific enough to guide a focused additional search. Do not
+claim factual proof beyond the evidence.
+
+Respond with ONE JSON object with exactly these keys:
+{"decision": "accept" or "revise",
+ "evidence_coverage": 0.0,
+ "source_quality": 0.0,
+ "unsupported_claims": ["finding_id or short description"],
+ "missing_aspects": ["aspect of the topic not covered"],
+ "issues": ["other problems"]}
+
+Rules:
+- evidence_coverage and source_quality are numbers from 0 to 1.
+- Use "revise" only when more research would materially improve the findings.
+- The three list fields are arrays of strings (empty arrays when none).
+- Use no other keys."""

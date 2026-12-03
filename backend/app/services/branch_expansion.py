@@ -8,11 +8,13 @@ persisted session, and restores the previous valid tree on any failure.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from datetime import datetime, timezone
 from uuid import uuid4
 
 from app.contracts import BranchExpansionRequest, Citation, KnowledgeTree
+from app.core.research_budget import budget_for_depth
 from app.persistence.models import (
     BranchExpansionRecord,
     BranchExpansionResponse,
@@ -33,6 +35,8 @@ from app.workflow.expansion import (
 )
 from app.workflow.graph import run_branch_expansion
 from app.workflow.state import merge_evidence, merge_findings
+
+logger = logging.getLogger(__name__)
 
 Dependencies = tuple[Retriever, StructuredResearchModel, EvidenceIndex]
 
@@ -201,7 +205,10 @@ async def expand_branch(
             session.tree,
             request.node_id,
             request.instructions,
-            request.max_refinements,
+            min(
+                request.max_refinements,
+                budget_for_depth(session.request.depth).refinement_passes,
+            ),
         )
         branch = build_branch_context(
             session.tree,
@@ -220,6 +227,7 @@ async def expand_branch(
             session.session_id,
         )
     except Exception as exc:
+        logger.exception("Branch expansion of %s failed", request.session_id)
         if isinstance(exc, (ConfigurationError, EmbeddingError, EvidenceIndexError)):
             status_code, message = 503, str(exc)
         else:
