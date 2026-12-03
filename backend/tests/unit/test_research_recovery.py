@@ -8,6 +8,7 @@ from datetime import date
 
 import httpx
 import pytest
+from test_chroma import FakeCollection, FakeEmbeddings
 from test_stream_progress import SOURCE, Model, chunk
 
 from app.api.routes import research as research_route
@@ -15,6 +16,7 @@ from app.contracts import ResearchRequest
 from app.main import app
 from app.persistence.repository import InMemorySessionRepository
 from app.retrieval import embeddings
+from app.retrieval.chroma import ChromaEvidenceIndex
 from app.retrieval.embeddings import EmbeddingError, VoyageEmbeddingProvider
 from app.retrieval.service import RetrievalService, SearchHit, published_day
 from app.workflow import graph, progress
@@ -320,6 +322,26 @@ def test_stop_interrupts_rate_limit_backoff(monkeypatch):
             _voyage().embed_query("topic")
     assert time.monotonic() - started < 2
     assert len(calls) == 1
+
+
+# --- Synthesizer and Critic share one query embedding ------------------------
+
+
+def test_identical_queries_are_embedded_once():
+    class Counting(FakeEmbeddings):
+        def __init__(self):
+            self.queries = 0
+
+        def embed_query(self, query):
+            self.queries += 1
+            return super().embed_query(query)
+
+    provider = Counting()
+    index = ChromaEvidenceIndex(provider, collection=FakeCollection())
+    index.query("topic aspects", "run-1")
+    index.query("topic aspects", "run-1")
+    index.query("different focus", "run-1")
+    assert provider.queries == 2
 
 
 # --- LLM (Groq) 429 on the Critic: back off instead of failing the run ---------

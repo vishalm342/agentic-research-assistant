@@ -14,6 +14,26 @@ from app.workflow.progress import report
 
 logger = logging.getLogger(__name__)
 
+# chromadb 0.5.x calls posthog.capture() with an argument signature newer
+# posthog releases reject, logging a harmless "Failed to send telemetry event"
+# on every collection operation. Telemetry is disabled below; this keeps the
+# leftover error line out of the logs. Only Chroma's telemetry logger is muted.
+logging.getLogger("chromadb.telemetry.product.posthog").setLevel(logging.CRITICAL)
+
+
+def _persistent_client(path: str):
+    """Open a local Chroma store with anonymized telemetry disabled.
+
+    Every client for the same path in this process must use identical
+    settings, so all of Arbor's call sites go through this helper.
+    """
+    import chromadb
+    from chromadb.config import Settings
+
+    return chromadb.PersistentClient(
+        path=path, settings=Settings(anonymized_telemetry=False)
+    )
+
 
 def content_hash(model_key: str, text: str) -> str:
     """Fingerprint of (embedding model, exact chunk text).
@@ -53,17 +73,19 @@ class ChromaEvidenceIndex:
         collection: Any | None = None,
     ) -> None:
         self.embedding_provider = embedding_provider
+        # Synthesizer and Critic query with the same text; embed it once.
+        self._query_vectors: dict[str, list[float]] = {}
         if collection is not None:
             self.collection = collection
             return
         try:
-            import chromadb
+            import chromadb  # noqa: F401 - availability check
         except ImportError as exc:
             raise EvidenceIndexError(
                 "Chroma is not installed; install backend/requirements.txt"
             ) from exc
         try:
-            client = chromadb.PersistentClient(path=path)
+            client = _persistent_client(path)
             metadata = self._embedding_metadata()
             self.collection = client.get_or_create_collection(
                 name=collection_name, metadata=metadata
@@ -180,10 +202,14 @@ class ChromaEvidenceIndex:
         if limit <= 0:
             return []
         try:
-            query_vector = validate_vector(
-                self.embedding_provider.embed_query(query),
-                getattr(self.embedding_provider, "dimensions", None),
-            )
+            cache = self.__dict__.setdefault("_query_vectors", {})
+            query_vector = cache.get(query)
+            if query_vector is None:
+                query_vector = validate_vector(
+                    self.embedding_provider.embed_query(query),
+                    getattr(self.embedding_provider, "dimensions", None),
+                )
+                cache[query] = query_vector
             result = self.collection.query(
                 query_embeddings=[query_vector],
                 n_results=limit,
@@ -225,11 +251,11 @@ class ChromaEvidenceIndex:
 def delete_run_evidence(path: str, collection_name: str, run_id: str) -> None:
     """Remove every indexed chunk of one research run (no embeddings needed)."""
     try:
-        import chromadb
+        import chromadb  # noqa: F401 - availability check
     except ImportError as exc:
         raise EvidenceIndexError("Chroma is not installed") from exc
     try:
-        client = chromadb.PersistentClient(path=path)
+        client = _persistent_client(path)
         collection = client.get_or_create_collection(name=collection_name)
         collection.delete(where={"run_id": run_id})
     except Exception as exc:
