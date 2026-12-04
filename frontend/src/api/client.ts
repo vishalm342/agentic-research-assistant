@@ -1,3 +1,4 @@
+import { auth } from '../auth/firebase'
 import { SseParser } from './sse'
 import type {
   BranchExpansionRequest,
@@ -9,7 +10,7 @@ import type {
 
 /**
  * Thin HTTP layer for the Arbor backend. Every request goes through
- * `request()`, which is the single place to add auth headers later.
+ * `request()`, which attaches the signed-in user's Firebase ID token.
  */
 const BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? ''
 
@@ -37,10 +38,21 @@ async function errorFrom(response: Response): Promise<ApiError> {
 
 async function request(path: string, init: RequestInit = {}): Promise<Response> {
   let response: Response
+  let token: string | undefined
+  try {
+    // Cached by Firebase and refreshed automatically shortly before expiry.
+    token = await auth?.currentUser?.getIdToken()
+  } catch {
+    throw new ApiError(401, 'Your session has expired. Sign in again.')
+  }
   try {
     response = await fetch(`${BASE}${path}`, {
       ...init,
-      headers: { 'Content-Type': 'application/json', ...init.headers },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...init.headers,
+      },
     })
   } catch {
     throw new ApiError(0, 'Cannot reach the Arbor backend. Is it running?')
