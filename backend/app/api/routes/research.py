@@ -30,9 +30,13 @@ from app.retrieval.chroma import (
 )
 from app.retrieval.embeddings import EmbeddingError, VoyageEmbeddingProvider
 from app.retrieval.providers import DuckDuckGoProvider, TavilyProvider
-from app.retrieval.service import RetrievalService
+from app.retrieval.service import NoEvidenceError, RetrievalService, SearchError
 from app.services.branch_expansion import BranchExpansionError, expand_branch
-from app.services.model import ConfigurationError, OpenAICompatibleModel
+from app.services.model import (
+    ConfigurationError,
+    ModelRateLimitError,
+    OpenAICompatibleModel,
+)
 from app.workflow.graph import run_workflow, stream_workflow
 from app.workflow.progress import RunCancelled, reporting
 
@@ -42,6 +46,32 @@ _stream_tasks: set[asyncio.Task] = set()
 # session_id -> cancel flag for streaming runs owned by this process.
 _active_runs: dict[str, threading.Event] = {}
 CANCELLED_ERROR = "Stopped by user"
+GENERIC_FAILURE = "Research workflow failed"
+
+
+def _failure_reason(exc: BaseException) -> str | None:
+    """A user-safe, actionable reason for known failures; None otherwise.
+
+    These messages are composed by Arbor itself and never contain credentials.
+    """
+    if isinstance(
+        exc, (NoEvidenceError, SearchError, ConfigurationError, ModelRateLimitError)
+    ):
+        return str(exc)
+    cause: BaseException | None = exc
+    while cause is not None:
+        if isinstance(cause, EmbeddingError):
+            return str(cause)
+        cause = cause.__cause__
+    if isinstance(exc, EvidenceIndexError):
+        return "Research workflow unavailable: the evidence index failed"
+    return None
+
+
+class _WorkerFailure(RuntimeError):
+    def __init__(self, kind: str, reason: str | None) -> None:
+        super().__init__(kind)
+        self.kind, self.reason = kind, reason
 
 
 def _tree_citations(node: KnowledgeNode) -> list[Citation]:
@@ -159,6 +189,9 @@ async def research(request: ResearchRequest) -> ResearchResult:
                 detail="Research completed but session persistence failed",
             ) from exc
         return result
+    except NoEvidenceError as exc:
+        await _mark_failed(repository, session, str(exc))
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except ConfigurationError as exc:
         await _mark_failed(repository, session)
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -189,23 +222,31 @@ def _stream_worker(
     or node boundary; a single in-flight HTTP/LLM call cannot be interrupted.
     """
 
-    def on_progress(stage: str, data: dict) -> None:
+    def check_cancelled() -> None:
         if cancel is not None and cancel.is_set():
             raise RunCancelled
+
+    def on_progress(stage: str, data: dict) -> None:
+        check_cancelled()
         loop.call_soon_threadsafe(queue.put_nowait, ("progress", (stage, data)))
 
     try:
-        with reporting(on_progress):
+        with reporting(on_progress, check_cancelled):
             _consume_stream(request, session_id, queue, loop, cancel)
     except RunCancelled:
         loop.call_soon_threadsafe(queue.put_nowait, ("cancelled", None))
-    except (ConfigurationError, EmbeddingError, EvidenceIndexError):
+    except NoEvidenceError as exc:
+        logger.warning("Research run %s: %s", session_id, exc)
+        loop.call_soon_threadsafe(queue.put_nowait, ("failed", str(exc)))
+    except (ConfigurationError, EmbeddingError, EvidenceIndexError) as exc:
         logger.exception("Research run %s: provider unavailable", session_id)
-        loop.call_soon_threadsafe(queue.put_nowait, ("unavailable", None))
-    except Exception:
-        # Log the real cause server-side; clients get a generic message.
+        loop.call_soon_threadsafe(
+            queue.put_nowait, ("unavailable", _failure_reason(exc))
+        )
+    except Exception as exc:
+        # Log the real cause server-side; clients get only a safe reason.
         logger.exception("Research run %s failed", session_id)
-        loop.call_soon_threadsafe(queue.put_nowait, ("failed", None))
+        loop.call_soon_threadsafe(queue.put_nowait, ("failed", _failure_reason(exc)))
 
 
 def _consume_stream(request, session_id: str, queue, loop, cancel) -> None:
@@ -268,7 +309,7 @@ async def _produce_stream(
                 )
                 continue
             if kind in {"unavailable", "failed"}:
-                raise RuntimeError(kind)
+                raise _WorkerFailure(kind, item)
             last_state = item
             if item.get("synthesis_passes", 0) > seen_synthesis_pass:
                 seen_synthesis_pass = item["synthesis_passes"]
@@ -352,21 +393,20 @@ async def _produce_stream(
             # Stopped (or deleted) by the user: keep the cancelled status.
             await queue.put(_sse("cancelled", {"session_id": session.session_id}))
             return
-        await _mark_failed(repository, session)
-        unavailable = (
-            isinstance(exc, (ConfigurationError, EmbeddingError, EvidenceIndexError))
-            or str(exc) == "unavailable"
+        if isinstance(exc, _WorkerFailure):
+            reason = exc.reason
+            unavailable = exc.kind == "unavailable"
+        else:
+            # e.g. persisting the completed result failed.
+            logger.exception("Research run %s failed", session.session_id)
+            reason = _failure_reason(exc)
+            unavailable = False
+        error = reason or (
+            "Research workflow unavailable" if unavailable else GENERIC_FAILURE
         )
+        await _mark_failed(repository, session, error)
         await queue.put(
-            _sse(
-                "failed",
-                {
-                    "session_id": session.session_id,
-                    "error": "Research workflow unavailable"
-                    if unavailable
-                    else "Research workflow failed",
-                },
-            )
+            _sse("failed", {"session_id": session.session_id, "error": error})
         )
     finally:
         _active_runs.pop(session.session_id, None)
@@ -410,10 +450,12 @@ async def research_stream(request: ResearchRequest, http_request: Request):
     )
 
 
-async def _mark_failed(repository, session: ResearchSession) -> None:
+async def _mark_failed(
+    repository, session: ResearchSession, error: str = GENERIC_FAILURE
+) -> None:
     session.status = "failed"
     session.updated_at = datetime.now(timezone.utc)
-    session.errors = ["Research workflow failed"]
+    session.errors = [error]
     try:
         await repository.update(session)
     except PersistenceError:
