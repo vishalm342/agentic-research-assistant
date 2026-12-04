@@ -96,6 +96,7 @@ def base_tree() -> KnowledgeTree:
 def base_session(status: str = "completed") -> ResearchSession:
     return ResearchSession(
         session_id=RUN,
+        owner_uid="test-user",
         request=ResearchRequest(topic="test topic"),
         status=status,
         sources=[source("s1"), source("s2")],

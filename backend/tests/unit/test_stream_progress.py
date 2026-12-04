@@ -105,7 +105,8 @@ async def test_researcher_progress_is_streamed_before_node_finishes(monkeypatch)
     assert events.count("research_activity") == 5  # search, 2 fetch, 2 embed
     assert '"stage":"embed","done":1,"total":1' in body
     assert events[-1] == "completed"
-    assert (await repository.list(limit=1, offset=0))[0].status == "completed"
+    stored = await repository.list(limit=1, offset=0, owner_uid="test-user")
+    assert stored[0].status == "completed"
 
 
 @pytest.mark.asyncio
@@ -116,4 +117,5 @@ async def test_cancel_interrupts_inside_researcher_node(monkeypatch):
     assert events[-1] == "cancelled"
     assert "synthesis_progress" not in events and "completed" not in events
     assert events.count("research_activity") == 2  # stopped at the third report
-    assert (await repository.list(limit=1, offset=0))[0].status != "completed"
+    stored = await repository.list(limit=1, offset=0, owner_uid="test-user")
+    assert stored[0].status != "completed"

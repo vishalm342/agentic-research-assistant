@@ -7,10 +7,11 @@ import threading
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.auth.firebase import AuthUser, current_user
 from app.contracts import (
     BranchExpansionRequest,
     Citation,
@@ -32,6 +33,7 @@ from app.retrieval.embeddings import EmbeddingError, VoyageEmbeddingProvider
 from app.retrieval.providers import DuckDuckGoProvider, TavilyProvider
 from app.retrieval.service import NoEvidenceError, RetrievalService, SearchError
 from app.services.branch_expansion import BranchExpansionError, expand_branch
+from app.services.legacy_claim import claim_legacy_sessions
 from app.services.model import (
     ConfigurationError,
     ModelRateLimitError,
@@ -40,7 +42,8 @@ from app.services.model import (
 from app.workflow.graph import run_workflow, stream_workflow
 from app.workflow.progress import RunCancelled, reporting
 
-router = APIRouter(prefix="/api")
+# Every research endpoint requires a verified Firebase user.
+router = APIRouter(prefix="/api", dependencies=[Depends(current_user)])
 logger = logging.getLogger(__name__)
 _stream_tasks: set[asyncio.Task] = set()
 # session_id -> cancel flag for streaming runs owned by this process.
@@ -153,12 +156,15 @@ def _result_from_state(session: ResearchSession, state: dict) -> ResearchResult:
 
 
 @router.post("/research", response_model=ResearchResult)
-async def research(request: ResearchRequest) -> ResearchResult:
+async def research(
+    request: ResearchRequest, user: AuthUser = Depends(current_user)
+) -> ResearchResult:
     if not settings.llm_model or not settings.llm_api_key:
         raise HTTPException(status_code=503, detail="Research model is not configured")
     repository = get_repository()
     session = ResearchSession(
         session_id=str(uuid4()),
+        owner_uid=user.uid,
         request=request,
         status="running",
         started_at=datetime.now(timezone.utc),
@@ -422,12 +428,17 @@ async def _stream_events(request: Request, queue: asyncio.Queue):
 
 
 @router.post("/research/stream")
-async def research_stream(request: ResearchRequest, http_request: Request):
+async def research_stream(
+    request: ResearchRequest,
+    http_request: Request,
+    user: AuthUser = Depends(current_user),
+):
     if not settings.llm_model or not settings.llm_api_key:
         raise HTTPException(status_code=503, detail="Research model is not configured")
     repository = get_repository()
     session = ResearchSession(
         session_id=str(uuid4()),
+        owner_uid=user.uid,
         request=request,
         status="running",
         started_at=datetime.now(timezone.utc),
@@ -472,9 +483,10 @@ def _expansion_dependencies():
 
 @router.post("/research/expand", response_model=BranchExpansionResponse)
 async def expand_research_branch(
-    request: BranchExpansionRequest,
+    request: BranchExpansionRequest, user: AuthUser = Depends(current_user)
 ) -> BranchExpansionResponse:
     """Research one node of an existing session more deeply and merge it in."""
+    await _load_session(request.session_id, user)  # ownership check
     try:
         return await expand_branch(request, get_repository(), _expansion_dependencies)
     except BranchExpansionError as exc:
@@ -485,26 +497,30 @@ class SessionRename(BaseModel):
     title: str = Field(min_length=1, max_length=200)
 
 
-async def _load_session(session_id: str) -> ResearchSession:
+async def _load_session(session_id: str, user: AuthUser) -> ResearchSession:
+    """The session if ``user`` owns it. Someone else's session is reported as
+    not found, so session ids cannot be probed."""
     try:
         session = await get_repository().get(session_id)
     except PersistenceError as exc:
         raise HTTPException(
             status_code=503, detail="MongoDB persistence is unavailable"
         ) from exc
-    if session is None:
+    if session is None or session.owner_uid != user.uid:
         raise HTTPException(status_code=404, detail="Research session not found")
     return session
 
 
 @router.post("/research/{session_id}/cancel", response_model=ResearchSession)
-async def cancel_research(session_id: str) -> ResearchSession:
+async def cancel_research(
+    session_id: str, user: AuthUser = Depends(current_user)
+) -> ResearchSession:
     """Stop a running research session.
 
     A run owned by this process stops at its next agent boundary; a run left
     behind by a previous process is simply marked as stopped.
     """
-    session = await _load_session(session_id)
+    session = await _load_session(session_id, user)
     if session.status == "expanding":
         raise HTTPException(
             status_code=409, detail="Branch expansions cannot be stopped"
@@ -528,11 +544,12 @@ async def cancel_research(session_id: str) -> ResearchSession:
 
 @router.patch("/research/{session_id}", response_model=ResearchSession)
 async def rename_research_session(
-    session_id: str, body: SessionRename
+    session_id: str, body: SessionRename, user: AuthUser = Depends(current_user)
 ) -> ResearchSession:
     title = " ".join(body.title.split())
     if not title:
         raise HTTPException(status_code=422, detail="Title cannot be blank")
+    await _load_session(session_id, user)  # ownership check
     try:
         found = await get_repository().set_title(session_id, title)
     except PersistenceError as exc:
@@ -541,13 +558,15 @@ async def rename_research_session(
         ) from exc
     if not found:
         raise HTTPException(status_code=404, detail="Research session not found")
-    return await _load_session(session_id)
+    return await _load_session(session_id, user)
 
 
 @router.delete("/research/{session_id}", status_code=204)
-async def delete_research_session(session_id: str) -> Response:
+async def delete_research_session(
+    session_id: str, user: AuthUser = Depends(current_user)
+) -> Response:
     """Delete a session and, best-effort, its indexed Chroma evidence."""
-    session = await _load_session(session_id)
+    session = await _load_session(session_id, user)
     if session.status == "expanding":
         raise HTTPException(
             status_code=409,
@@ -580,25 +599,23 @@ async def delete_research_session(session_id: str) -> Response:
 
 
 @router.get("/research/{session_id}", response_model=ResearchSession)
-async def get_research_session(session_id: str) -> ResearchSession:
-    try:
-        session = await get_repository().get(session_id)
-    except PersistenceError as exc:
-        raise HTTPException(
-            status_code=503, detail="MongoDB persistence is unavailable"
-        ) from exc
-    if session is None:
-        raise HTTPException(status_code=404, detail="Research session not found")
-    return session
+async def get_research_session(
+    session_id: str, user: AuthUser = Depends(current_user)
+) -> ResearchSession:
+    return await _load_session(session_id, user)
 
 
 @router.get("/research", response_model=list[ResearchSession])
 async def list_research_sessions(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    user: AuthUser = Depends(current_user),
 ) -> list[ResearchSession]:
     try:
-        return await get_repository().list(limit=limit, offset=offset)
+        await claim_legacy_sessions(get_repository(), user)
+        return await get_repository().list(
+            limit=limit, offset=offset, owner_uid=user.uid
+        )
     except PersistenceError as exc:
         raise HTTPException(
             status_code=503, detail="MongoDB persistence is unavailable"

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from pydantic import TypeAdapter
 
@@ -29,6 +30,28 @@ class SessionNotFound(PersistenceError):
     pass
 
 
+LEGACY_CLAIM_ID = "legacy_session_claim_v1"
+
+
+@dataclass
+class LegacyClaimResult:
+    status: Literal["claimed", "already_claimed", "owned_by_another_account"]
+    session_ids: list[str] = field(default_factory=list)
+
+
+def _is_legacy(document: dict, before: datetime) -> bool:
+    """Unowned and created before the cutoff."""
+    if document.get("owner_uid") is not None:
+        return False
+    try:
+        created = _JSON_DATETIME.validate_python(document.get("created_at"))
+    except Exception:
+        return False
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    return created < before
+
+
 class SessionRepository(Protocol):
     async def ping(self) -> None: ...
 
@@ -38,7 +61,17 @@ class SessionRepository(Protocol):
 
     async def get(self, session_id: str) -> ResearchSession | None: ...
 
-    async def list(self, limit: int, offset: int) -> list[ResearchSession]: ...
+    async def list(
+        self, limit: int, offset: int, owner_uid: str
+    ) -> list[ResearchSession]: ...
+
+    async def claim_legacy(self, uid: str, before: datetime) -> LegacyClaimResult:
+        """Give unowned sessions created before ``before`` to ``uid``, once.
+
+        The first successful claimant is recorded; later calls by the same uid
+        are no-ops and calls by any other uid never claim anything.
+        """
+        ...
 
     async def transition_status(
         self, session_id: str, expected: SessionStatus, new: SessionStatus
@@ -78,7 +111,12 @@ class UnavailableSessionRepository:
     async def get(self, session_id: str) -> ResearchSession | None:
         raise PersistenceUnavailable(self.reason)
 
-    async def list(self, limit: int, offset: int) -> list[ResearchSession]:
+    async def list(
+        self, limit: int, offset: int, owner_uid: str
+    ) -> list[ResearchSession]:
+        raise PersistenceUnavailable(self.reason)
+
+    async def claim_legacy(self, uid: str, before: datetime) -> LegacyClaimResult:
         raise PersistenceUnavailable(self.reason)
 
     async def transition_status(
@@ -104,6 +142,7 @@ class InMemorySessionRepository:
 
     def __init__(self) -> None:
         self._sessions: dict[str, ResearchSession] = {}
+        self._legacy_claim: dict | None = None
 
     async def ping(self) -> None:
         return None
@@ -121,18 +160,25 @@ class InMemorySessionRepository:
             raise SessionNotFound("Research session was not found")
         session.updated_at = datetime.now(timezone.utc)
         stored = ResearchSession.model_validate(session.model_dump())
-        stored.title = self._sessions[session.session_id].title
+        previous = self._sessions[session.session_id]
+        stored.title = previous.title
+        stored.owner_uid = previous.owner_uid  # ownership never changes here
         self._sessions[session.session_id] = stored
         session.title = stored.title
+        session.owner_uid = stored.owner_uid
         return await self.get(session.session_id)  # type: ignore[return-value]
 
     async def get(self, session_id: str) -> ResearchSession | None:
         session = self._sessions.get(session_id)
         return ResearchSession.model_validate(session.model_dump()) if session else None
 
-    async def list(self, limit: int, offset: int) -> list[ResearchSession]:
+    async def list(
+        self, limit: int, offset: int, owner_uid: str
+    ) -> list[ResearchSession]:
         ordered = sorted(
-            self._sessions.values(), key=lambda item: item.updated_at, reverse=True
+            (s for s in self._sessions.values() if s.owner_uid == owner_uid),
+            key=lambda item: item.updated_at,
+            reverse=True,
         )
         return [
             ResearchSession.model_validate(item.model_dump())
@@ -161,6 +207,28 @@ class InMemorySessionRepository:
 
     async def delete(self, session_id: str) -> bool:
         return self._sessions.pop(session_id, None) is not None
+
+    async def claim_legacy(self, uid: str, before: datetime) -> LegacyClaimResult:
+        if self._legacy_claim is None:
+            self._legacy_claim = {"uid": uid, "status": "started"}
+        marker = self._legacy_claim
+        if marker["uid"] != uid:
+            return LegacyClaimResult("owned_by_another_account")
+        if marker["status"] == "completed":
+            return LegacyClaimResult("already_claimed", list(marker["session_ids"]))
+        if "session_ids" not in marker:
+            marker["session_ids"] = [
+                sid
+                for sid, s in self._sessions.items()
+                if _is_legacy(s.model_dump(mode="json"), before)
+            ]
+        for sid in marker["session_ids"]:
+            session = self._sessions.get(sid)
+            if session is not None and session.owner_uid is None:
+                # Only the owner changes: contents and timestamps are untouched.
+                self._sessions[sid] = session.model_copy(update={"owner_uid": uid})
+        marker["status"] = "completed"
+        return LegacyClaimResult("claimed", list(marker["session_ids"]))
 
     async def mark_interrupted(self) -> int:
         count = 0
@@ -202,6 +270,7 @@ class MongoResearchSessionRepository:
             client = AsyncIOMotorClient(uri, serverSelectionTimeoutMS=3000)
         self.client = client
         self.collection = client[database][collection_name]
+        self.migrations = client[database]["arbor_migrations"]
 
     async def ping(self) -> None:
         try:
@@ -225,6 +294,7 @@ class MongoResearchSessionRepository:
             document = session.as_mongo()
             document.pop("session_id", None)
             document.pop("title", None)  # owned by set_title (rename)
+            document.pop("owner_uid", None)  # set at creation or by claim_legacy
             result = await self.collection.update_one(
                 {"_id": session.session_id}, {"$set": document}, upsert=False
             )
@@ -246,10 +316,12 @@ class MongoResearchSessionRepository:
         except Exception as exc:
             raise PersistenceUnavailable("Could not retrieve research session") from exc
 
-    async def list(self, limit: int, offset: int) -> list[ResearchSession]:
+    async def list(
+        self, limit: int, offset: int, owner_uid: str
+    ) -> list[ResearchSession]:
         try:
             cursor = (
-                self.collection.find({})
+                self.collection.find({"owner_uid": owner_uid})
                 .sort("updated_at", -1)
                 .skip(offset)
                 .limit(limit)
@@ -297,6 +369,58 @@ class MongoResearchSessionRepository:
             return result.deleted_count == 1
         except Exception as exc:
             raise PersistenceUnavailable("Could not delete research session") from exc
+
+    async def claim_legacy(self, uid: str, before: datetime) -> LegacyClaimResult:
+        """Retry-safe: the marker pins the claimant and the exact session ids
+        before any session changes, so a retry finishes the same set."""
+        try:
+            marker = await self.migrations.find_one({"_id": LEGACY_CLAIM_ID})
+            if marker is None:
+                try:
+                    await self.migrations.insert_one(
+                        {
+                            "_id": LEGACY_CLAIM_ID,
+                            "uid": uid,
+                            "status": "started",
+                            "started_at": _now_json(),
+                        }
+                    )
+                except Exception as exc:
+                    if "duplicate" not in str(exc).lower():
+                        raise
+                marker = await self.migrations.find_one({"_id": LEGACY_CLAIM_ID})
+            if marker["uid"] != uid:
+                return LegacyClaimResult("owned_by_another_account")
+            if marker.get("status") == "completed":
+                return LegacyClaimResult(
+                    "already_claimed", list(marker.get("session_ids", []))
+                )
+            ids = marker.get("session_ids")
+            if ids is None:
+                ids = [
+                    document["_id"]
+                    async for document in self.collection.find(
+                        {"owner_uid": None}, {"owner_uid": 1, "created_at": 1}
+                    )
+                    if _is_legacy(document, before)
+                ]
+                await self.migrations.update_one(
+                    {"_id": LEGACY_CLAIM_ID, "uid": uid},
+                    {"$set": {"session_ids": ids, "cutoff": before.isoformat()}},
+                )
+            if ids:
+                # Only owner_uid is written; contents and timestamps are kept.
+                await self.collection.update_many(
+                    {"_id": {"$in": ids}, "owner_uid": None},
+                    {"$set": {"owner_uid": uid}},
+                )
+            await self.migrations.update_one(
+                {"_id": LEGACY_CLAIM_ID, "uid": uid},
+                {"$set": {"status": "completed", "completed_at": _now_json()}},
+            )
+            return LegacyClaimResult("claimed", list(ids))
+        except Exception as exc:
+            raise PersistenceUnavailable("Could not claim legacy sessions") from exc
 
     async def mark_interrupted(self) -> int:
         try:

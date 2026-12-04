@@ -1,5 +1,6 @@
 """Centralized environment-backed application settings."""
 
+from datetime import datetime
 from typing import Literal
 
 from pydantic import AliasChoices, Field
@@ -81,6 +82,22 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices(
             "ARBOR_MAX_CHUNKS_PER_SOURCE", "MAX_CHUNKS_PER_SOURCE"
         ),
+    )
+    # Firebase project whose ID tokens the API accepts (public identifier).
+    firebase_project_id: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "ARBOR_FIREBASE_PROJECT_ID", "FIREBASE_PROJECT_ID"
+        ),
+    )
+    # One-time claim of sessions created before authentication existed. Both
+    # must be set; the claim runs only for this verified Google account and
+    # only for unowned sessions created before the cutoff.
+    legacy_owner_email: str | None = Field(
+        default=None, validation_alias=AliasChoices("ARBOR_LEGACY_OWNER_EMAIL")
+    )
+    legacy_claim_before: datetime | None = Field(
+        default=None, validation_alias=AliasChoices("ARBOR_LEGACY_CLAIM_BEFORE")
     )
     evidence_chunk_size: int = 800
     evidence_chunk_overlap: int = 120

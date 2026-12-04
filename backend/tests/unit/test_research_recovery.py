@@ -164,7 +164,7 @@ async def _stream(monkeypatch, retriever, model, index, body=None):
         for line in response.text.splitlines()
         if line.startswith("event:")
     ]
-    session = (await repository.list(limit=1, offset=0))[0]
+    session = (await repository.list(limit=1, offset=0, owner_uid="test-user"))[0]
     return events, response.text, session
 
 

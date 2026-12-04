@@ -42,6 +42,9 @@ class ResearchSession(BaseModel):
     """JSON-safe session snapshot stored as one MongoDB document."""
 
     session_id: str = Field(min_length=1)
+    # Firebase UID of the owner. None only for sessions created before
+    # authentication existed; those are visible to nobody until claimed.
+    owner_uid: str | None = None
     request: ResearchRequest
     # Optional display name set by the user; the research topic stays unchanged.
     title: str | None = Field(default=None, max_length=200)
