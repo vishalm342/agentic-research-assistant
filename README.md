@@ -1,238 +1,234 @@
-# Arbor - Agentic Research Assistant
+# Arbor — Research that grows with your questions
 
-> **Status:** Planning / early development  
-> **Challenge:** Wissen Technologies — GenAI Engineer Internship, R2 Demo Round  
-> **Submission deadline:** Friday, 4 December 2026, 4:00 PM IST
+Arbor turns a research question into a source-grounded knowledge tree. It searches and reads web pages, extracts evidence, asks a language model to synthesize and critique findings, then lets you explore citations and deepen a selected branch without restarting the whole investigation.
 
-An agentic research application that turns a research question into an **expandable, source-grounded hierarchical knowledge tree**. Users can choose a research depth and optional constraints, inspect the evidence behind individual findings, and request deeper research on one branch without restarting the entire investigation.
+## Problem and goals
 
-> This README describes the intended design and delivery scope. A capability is not considered implemented until it exists in the repository and has been tested. Update the status and setup instructions as the project becomes runnable.
+Research answers are often long and linear. It can be hard to see how subtopics relate, trace an individual claim to its sources, or investigate one gap without repeating the research. Arbor aims to make research navigable and iterative: organize findings hierarchically, keep evidence and source links attached, show progress while a run is active, and preserve completed work between visits.
 
-## 1. Problem
+## Live application
 
-Traditional research assistants commonly return a long, mostly linear answer. That makes it difficult to navigate a topic, identify evidence behind a particular claim, or investigate one subtopic further without repeating the entire research process.
+- **Frontend:** [https://agentic-research-assistant-khaki.vercel.app/](https://agentic-research-assistant-khaki.vercel.app/)
+- **Backend:** [https://agentic-research-assistant-8lqj.onrender.com](https://agentic-research-assistant-8lqj.onrender.com) — liveness at `/health`; MongoDB readiness at `/ready`.
 
-This project aims to provide:
+Research endpoints require a signed-in Firebase account. Backend health endpoints are public.
 
-- A hierarchical view of a topic, subtopics, and individual findings.
-- Traceable source links and citations attached to findings.
-- Explicit relevance and confidence indicators, with their meaning documented.
-- Iterative multi-agent research and review.
-- Targeted expansion of a selected branch while preserving the existing tree.
-- Progress updates and partial results while research is running.
+## Screenshots
 
-## 2. Intended user flow
+No screenshot asset is currently included in the repository. Add a screenshot under `docs/images/` and link it here when one is available. Capture only demo or otherwise non-sensitive research.
 
-1. Enter a research topic.
-2. Optionally choose depth (`shallow`, `medium`, or `deep`), preferred domains/sources, a time range, or aspects to prioritize.
-3. Start research and follow progress events as retrieval and agent steps run.
-4. Explore the generated knowledge tree. Each node presents a concise insight, supporting sources/citations, relevance, and confidence.
-5. Select a node and request deeper research. The system researches that branch, checks the new evidence, and merges additions into the existing tree.
-6. Inspect or export the structured result as JSON, as well as use the human-readable tree interface.
+## Implemented features
 
-## 3. Proposed agent responsibilities
+- Firebase email/password accounts and Google sign-in, with Firebase ID-token verification by the API.
+- A LangGraph workflow with Researcher, Synthesizer, Critic, and Knowledge Organizer steps; the Critic can request a bounded additional retrieval and synthesis pass.
+- Tavily search when configured, with a DuckDuckGo instant-answer fallback; HTTPX page fetching, BeautifulSoup extraction, evidence chunking, and Voyage AI embeddings.
+- Evidence-grounded findings and citations displayed in a navigable tree, with source, evidence, and activity views.
+- POST-based Server-Sent Events for research progress, partial results, and terminal state.
+- MongoDB persistence for sessions, ownership, research results, lifecycle state, and expansion records. Session history is account-specific and survives frontend redeploys.
+- Synchronous selected-branch expansion that reuses indexed evidence where possible, preserves unrelated branches, and records expansion outcomes.
+- One-time claiming of eligible pre-authentication sessions by the configured verified Google account.
 
-| Agent | Responsibility | Expected output |
-|---|---|---|
-| **Researcher** | Search for relevant sources, retrieve page content, and collect source metadata. | Deduplicated source records and evidence passages. |
-| **Synthesizer** | Turn retrieved evidence into atomic, concise findings without losing source attribution. | Structured findings linked to evidence records. |
-| **Critic** | Identify unsupported claims, weak or conflicting evidence, missing coverage, and research gaps. | Findings review, issues, and bounded requests for more research. |
-| **Knowledge Organizer** | Group related findings into a coherent parent-child hierarchy. | Validated knowledge-tree nodes with stable IDs and source references. |
+The Organizer currently produces a root with finding-backed child nodes; it does not generate a multi-level taxonomy. Depth, domain/source preferences, and date ranges are not supported. See [docs/architecture.md](docs/architecture.md) for implementation and limitations.
 
-The graph will coordinate these responsibilities through shared state. The design should make retries bounded, preserve useful partial results, and avoid treating an LLM-generated score as an objective factual probability.
+## How a research session works
 
-## 4. Proposed architecture
+1. Sign in, enter a topic, and optionally add aspects to investigate. The app submits a request to the backend and streams progress.
+2. The Researcher searches and fetches pages, extracts text, embeds chunks, and adds them to the Chroma evidence index.
+3. The Synthesizer uses run-scoped passages to produce structured findings. The Critic checks support and coverage and may request another bounded pass.
+4. The Knowledge Organizer builds the current one-level tree. The API saves the session and the UI displays its findings and citations.
+5. Select a node and request deeper research. Arbor builds a focused request using the node and its ancestor context, then merges new children while retaining other branches.
+
+Research history in MongoDB is distinct from Chroma, which is a retrieval cache/index for evidence. The app currently displays the eight recovered historical sessions after their one-time ownership claim. Redeploying the frontend does not erase those MongoDB records.
+
+## Technology
+
+| Area | Technology |
+|---|---|
+| Frontend | React, TypeScript, Vite |
+| Authentication | Firebase Authentication (email/password and Google); backend verifies Firebase ID tokens |
+| API | Python 3.12, FastAPI, Pydantic, Uvicorn |
+| Workflow | LangGraph |
+| Search and page extraction | Tavily (optional), DuckDuckGo instant-answer endpoint, HTTPX, BeautifulSoup |
+| Embeddings and retrieval | Voyage AI `voyage-4-lite` (1024 dimensions), ChromaDB |
+| Persistent sessions | MongoDB via Motor |
+| Chat model | Configurable OpenAI-compatible chat-completions endpoint |
+| Frontend hosting | Vercel |
+| Backend hosting | Render |
+
+## Architecture at a glance
 
 ```mermaid
-flowchart TD
-    A[Research request + constraints] --> B[FastAPI research API]
-    B --> C[LangGraph workflow]
-    C --> D[Researcher]
-    D --> E[Source retrieval and scraping]
-    E --> F[Evidence records]
-    F --> G[Synthesizer]
-    G --> H[Structured findings]
-    H --> I[Critic / evidence review]
-    I -->|Gaps remain and budget permits| D
-    I -->|Review complete| J[Knowledge Organizer]
-    J --> K[Validated hierarchical tree]
-    K --> L[Persistence and JSON result]
-    C -. progress events .-> M[SSE stream]
-    M --> N[React tree UI]
-    L --> N
-    N -->|Expand selected node| O[Targeted branch request]
-    O --> C
+flowchart LR
+    U[Browser: React app] -->|Firebase ID token + JSON/SSE| API[FastAPI on Render]
+    U -->|Sign-in| FB[Firebase Authentication]
+    API -->|Verify token keys| FB
+    API --> G[LangGraph research workflow]
+    G --> S[Search and page retrieval]
+    G --> L[OpenAI-compatible chat model]
+    G --> E[Voyage embeddings]
+    E --> C[(Chroma evidence index)]
+    API --> M[(MongoDB session history)]
+    G -->|progress and partial tree| U
+    M -->|owned sessions| U
 ```
 
-This is a proposed logical architecture, not a claim that every box or connection is already implemented.
+MongoDB is the durable source for session history. Chroma stores vectors and evidence metadata for retrieval and can be rebuilt from retained source/chunk data using the explicit migration utility; it is not the session-history database. The current Render deployment configuration is managed on the hosting platform and is not checked into this repository. Full details are in [docs/architecture.md](docs/architecture.md).
 
-### Initial implementation direction
+## Prerequisites
 
-- **Orchestration:** LangGraph `StateGraph` with typed shared state, explicit nodes/edges, bounded conditional loops, and reducers where multiple node updates need to be combined.
-- **Backend:** Python and FastAPI.
-- **Retrieval:** Search-provider adapters, with a fallback provider; HTTP retrieval and parsing kept separate from agent prompts.
-- **Structured data:** Pydantic models at API and output-validation boundaries. `TypedDict` may describe LangGraph state for static typing; it does not itself perform runtime validation.
-- **Frontend:** React/Vite, reusing the existing ResearchFlow UI foundation where practical.
-- **Persistence:** Reuse or adapt the existing persistence layer only after verifying its current schema and lifecycle requirements.
-- **LLM access:** Provider configuration isolated behind a utility/adapter; model name, token limits, timeout, and retry policy must be explicit configuration rather than undocumented assumptions.
+- Python 3.12
+- Node.js 20.19+ or 22.12+ and npm (the Vite version's supported Node ranges)
+- A MongoDB instance, such as MongoDB Atlas
+- Firebase project with Authentication enabled
+- A chat-completions provider and a Voyage AI API key; Tavily is optional
 
-## 5. Knowledge-tree data contract (proposed)
+## Local development
 
-A node should have a stable identity so that a selected branch can be expanded and updated without replacing unrelated branches.
+### Backend
 
-```json
-{
-  "id": "node_retrieval_hybrid",
-  "parent_id": "node_retrieval",
-  "title": "Hybrid retrieval",
-  "insight": "Hybrid retrieval combines lexical and semantic signals to improve candidate coverage.",
-  "source_ids": ["source_01", "source_04"],
-  "citations": [
-    {
-      "source_id": "source_01",
-      "url": "https://example.com/article",
-      "title": "Example source",
-      "locator": "Section 2"
-    }
-  ],
-  "relevance_score": 0.88,
-  "confidence_score": 0.78,
-  "score_explanation": "Relevant to the requested aspect; supported by two partially independent sources.",
-  "children": []
-}
-```
-
-The values above are illustrative only. The final schema must be validated, and confidence/relevance scoring must have documented definitions. A score is an assessment signal, not proof that a claim is true. Claims without adequate evidence should be marked as uncertain or omitted rather than given invented citations.
-
-### Source and evidence principles
-
-- Keep source metadata separate from extracted evidence passages.
-- Link each finding to one or more evidence records and source URLs.
-- Preserve the title, URL, retrieval time, and useful page/section locator when available.
-- Deduplicate sources and retain provenance when the same source supports multiple findings.
-- Do not cite a page merely because it appeared in search results; verify that the retrieved content supports the finding.
-- Surface conflicting or insufficient evidence instead of silently resolving it.
-
-## 6. Adaptive-depth behaviour
-
-Branch expansion is a focused graph execution, not a full research restart.
-
-A branch-expansion request should carry at least:
-
-- Research/run ID and selected node ID.
-- Selected node title, current insight, and relevant ancestor context.
-- Existing source/evidence references for that branch.
-- The user's follow-up instruction and requested depth.
-- A bounded research budget (for example, maximum search calls, new sources, and refinement iterations).
-
-The workflow should retrieve evidence relevant to that branch, synthesize and critique the new findings, organize them beneath or within the selected node, validate the merge, and preserve all unaffected nodes. The merge must be idempotent where possible so retries do not create duplicate nodes.
-
-## 7. Progress and API direction
-
-The exact API contract will be finalized during implementation. A likely initial shape is:
-
-| Operation | Intended purpose |
-|---|---|
-| `POST /api/research` | Start a new research run with topic and optional constraints. |
-| `GET /api/research/{run_id}/events` | Stream progress and partial-tree events using SSE. |
-| `GET /api/research/{run_id}` | Retrieve run status and current/final structured result. |
-| `POST /api/research/{run_id}/nodes/{node_id}/expand` | Request targeted expansion of one branch. |
-
-Events should be typed and versionable (for example: `run.started`, `retrieval.completed`, `findings.updated`, `tree.node_added`, `critic.reviewed`, `run.completed`, and `run.failed`). Do not expose private chain-of-thought. Stream concise operational progress, tool activity summaries, counts, and validated partial results.
-
-## 8. Reliability and failure handling
-
-The application should handle at least:
-
-- Search provider timeout, rate limit, or unavailable service.
-- Empty or sparse search results.
-- Scraping failures, blocked pages, malformed HTML, and JavaScript-heavy pages.
-- Duplicate, irrelevant, stale, or low-quality sources.
-- LLM timeout, invalid JSON, truncation, and provider errors.
-- Critic loops that do not converge.
-- Partial failures during branch expansion or persistence.
-- Client disconnects during SSE streaming.
-
-Fallback behaviour should be explicit. For example, retain successfully retrieved evidence when one page fails; use the fallback search provider when appropriate; return a partial tree with a clear limitation message when evidence is sparse; and never fabricate citations to make the tree appear complete.
-
-## 9. Evaluation approach
-
-Evaluate at least **5 diverse topics** before expanding to 8. Include technical, business, and general-knowledge questions. Use the same recorded settings where possible and preserve the raw run outputs for inspection.
-
-Measure and report:
-
-- Task completion and useful tree coverage.
-- Relevance of retrieved sources and findings.
-- Citation support: whether the cited source actually supports the associated insight.
-- Unsupported-claim / hallucination observations.
-- Duplicate or misplaced nodes.
-- Branch-expansion correctness: selected branch changes while unrelated branches remain intact.
-- Latency: time to first progress event, time to first useful partial result, and total completion time.
-- Failure modes, fallback behaviour, and limitations.
-
-Do not report a single aggregate score without explaining the rubric and sample size. Manual citation checking should be documented separately from model-judged quality.
-
-## 10. Current status
-
-This section must be updated as work is completed.
-
-- [ ] New repository initialized and project configuration verified.
-- [ ] Existing ResearchFlow components audited for reuse.
-- [x] LangGraph state contract and reducers tested.
-- [x] Structured evidence and finding schemas implemented.
-- [x] Researcher and retrieval path working.
-- [x] Synthesizer producing validated findings with evidence references.
-- [x] Critic checking evidence support and coverage.
-- [x] Knowledge Organizer producing a validated hierarchical tree.
-- [x] Targeted branch expansion preserving unrelated nodes.
-- [ ] SSE progress and partial tree updates working.
-- [ ] Human-readable UI and JSON output working.
-- [x] Sparse-source and provider-failure paths tested.
-- [x] Chroma evidence chunking, embedding boundary, indexing, and run filtering tested.
-- [x] MongoDB research-session persistence, retrieval, listing, and readiness tested.
-- [ ] Evaluation suite and results documented.
-- [x] Architecture document and README updated for this backend slice.
-- [ ] Final local/deployed run verified and demo recorded.
-
-## 11. Verified backend setup
-
-The backend foundation is implemented in `backend/` and is compatible with
-Python 3.12. It currently provides the FastAPI application and `/health`
-endpoint. The research workflow uses search/scraping, deterministic evidence
-chunking, a separately configured embedding provider, and a persistent Chroma
-index. A completed session's node can be researched further with
-`POST /api/research/expand`; SSE remains planned.
-
-For a configured research run, set `ARBOR_LLM_MODEL`, `ARBOR_LLM_API_KEY`,
-`ARBOR_EMBEDDING_MODEL`, and `ARBOR_EMBEDDING_API_KEY`. Optional settings are
-`ARBOR_LLM_BASE_URL`, `ARBOR_EMBEDDING_BASE_URL`, `ARBOR_EMBEDDING_DIMENSIONS`,
-`CHROMA_PATH`, and `CHROMA_COLLECTION`. Chroma data is stored locally under
-`.data/` by default and is ignored by Git.
+From the repository root:
 
 ```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r backend/requirements-dev.txt
+cp .env.example .env
+```
+
+Fill in the backend settings described below, then run:
+
+```bash
 uvicorn app.main:app --app-dir backend --reload
 ```
 
-Verify the running service at `http://127.0.0.1:8000/health`, or run the test
-suite from the repository root:
+The API is available at `http://127.0.0.1:8000`. `GET /health` checks process liveness; `GET /ready` checks MongoDB connectivity. Research routes also require a valid Firebase sign-in and configured model and embedding providers.
+
+### Frontend
+
+In a second terminal:
 
 ```bash
-pytest
+cd frontend
+npm ci
+cp .env.example .env.local
+npm run dev
 ```
 
-## 12. Repository development
+Fill in Firebase web-app values. In local development Vite proxies `/api`, `/health`, and `/ready` to `http://127.0.0.1:8000` by default, so `VITE_API_BASE_URL` can remain unset. `ARBOR_API_TARGET` can point the development proxy at another backend. Open the URL printed by Vite (usually `http://localhost:5173`).
 
-See [`PLAN.md`](./PLAN.md) for the implementation sequence, acceptance criteria, and research-build-test loop.
+## Environment variables
 
-Once the first runnable vertical slice is committed, replace this section with verified setup instructions, required environment variables, migration/setup commands, test commands, and run commands. Never publish API keys or real credentials.
+Use placeholders in local and hosted configuration; never commit real credentials. The root `.env.example` and `frontend/.env.example` provide templates. The backend loads a root `.env`; Vite reads `frontend/.env.local` locally and Vercel project environment variables in production.
 
-## 13. Deliverables
+### Frontend — Vercel and local `.env.local`
 
-1. Working local or deployed application.
-2. GitHub repository with reproducible setup instructions.
-3. 5–8 minute demo video or live walkthrough.
-4. Evaluation results covering test topics, citation accuracy, latency, and failure modes.
-5. Brief architecture document explaining agent roles, state management, and design decisions.
+| Variable | Purpose |
+|---|---|
+| `VITE_API_BASE_URL` | Backend origin prepended to API requests. Set to `https://agentic-research-assistant-8lqj.onrender.com` in Vercel. Leave unset for the local Vite proxy. |
+| `VITE_FIREBASE_API_KEY` | Firebase Web App client configuration. |
+| `VITE_FIREBASE_AUTH_DOMAIN` | Firebase Auth domain, typically `your-project.firebaseapp.com`. |
+| `VITE_FIREBASE_PROJECT_ID` | Firebase project identifier used by the client. It must match the backend project. |
+| `VITE_FIREBASE_STORAGE_BUCKET` | Firebase Web App storage-bucket configuration value. |
+| `VITE_FIREBASE_MESSAGING_SENDER_ID` | Firebase Web App sender identifier. |
+| `VITE_FIREBASE_APP_ID` | Firebase Web App identifier. |
+
+These Firebase web configuration values are public client identifiers, not Admin SDK credentials. Do not put a Firebase service-account key in frontend settings.
+
+### Backend — Render and local `.env`
+
+| Variable | Purpose |
+|---|---|
+| `APP_NAME` | FastAPI title; defaults to `Arbor`. |
+| `ENVIRONMENT` | Defaults to `development`; currently defined in settings but not used by application logic. |
+| `ARBOR_FIREBASE_PROJECT_ID` | Required Firebase project ID for validating bearer ID tokens. Set to `arbor-220e1` in Render. |
+| `ARBOR_MONGODB_URI` | MongoDB connection string, e.g. `your-mongodb-connection-string`. Required for session history and research endpoints. |
+| `ARBOR_MONGODB_DATABASE` | MongoDB database name, e.g. `Arbor`. |
+| `ARBOR_LLM_BASE_URL` | OpenAI-compatible API base URL; defaults to `https://api.openai.com/v1`. |
+| `ARBOR_LLM_MODEL` | Chat model name required to run research. |
+| `ARBOR_LLM_API_KEY` | Secret key for the configured chat provider. |
+| `ARBOR_EMBEDDING_PROVIDER` | Currently must be `voyage`. |
+| `ARBOR_EMBEDDING_MODEL` | Currently supported model is `voyage-4-lite`. |
+| `ARBOR_EMBEDDING_API_KEY` | Secret Voyage AI API key. |
+| `ARBOR_EMBEDDING_DIMENSIONS` | Vector size; currently `1024`. Must match the selected embedding model configuration. |
+| `ARBOR_EMBEDDING_BATCH_SIZE` | Maximum number of texts per embedding request; defaults to `32`. |
+| `ARBOR_EMBEDDING_TIMEOUT_SECONDS` | Embedding request timeout; defaults to `120`. |
+| `ARBOR_MAX_CHUNKS_PER_SOURCE` | Maximum indexed chunks per fetched page; defaults to `10`. |
+| `TAVILY_API_KEY` | Optional Tavily search key. If unavailable or search returns no hits, the adapter tries DuckDuckGo. |
+| `CHROMA_PATH` | Persistent Chroma directory; defaults to `./.data/chroma`. Hosted persistence depends on the Render disk configuration. |
+| `CHROMA_COLLECTION` | Base collection name; defaults to `arbor_evidence`. The active collection is versioned by provider/model/dimensions. |
+
+The backend also accepts these compatibility aliases for selected settings: `MONGODB_URI`, `MONGODB_DATABASE`, `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY`, `ARBOR_TAVILY_API_KEY`, `VOYAGE_API_KEY`, `EMBEDDING_TIMEOUT_SECONDS`, `EMBEDDING_BATCH_SIZE`, `MAX_CHUNKS_PER_SOURCE`, and `FIREBASE_PROJECT_ID`. Prefer the canonical names in the table above. `ARBOR_EMBEDDING_PROVIDER`, `ARBOR_EMBEDDING_MODEL`, and `ARBOR_EMBEDDING_DIMENSIONS` have no alternate names.
+
+One-time historical-session claim settings:
+
+| Variable | Purpose |
+|---|---|
+| `ARBOR_LEGACY_OWNER_EMAIL` | Email of the verified Google account allowed to claim eligible unowned sessions. |
+| `ARBOR_LEGACY_CLAIM_BEFORE` | ISO 8601 cutoff; only unowned sessions created before this timestamp are eligible. |
+
+Both settings must be configured for the claim. The successful claim is pinned by the `legacy_session_claim_v1` marker in MongoDB and records Firebase UID ownership. After that marker and ownership records have been confirmed, these variables are no longer needed; removing them does not remove or transfer claimed sessions. The project ID and MongoDB settings remain required. Do not rerun a claim by changing the cutoff or owner after completion.
+
+Development-only Vite setting: `ARBOR_API_TARGET` changes the local proxy target and defaults to `http://127.0.0.1:8000`; it is not a Vercel runtime setting. Optional MongoDB integration tests use `ARBOR_TEST_MONGODB_URI` and `ARBOR_TEST_MONGODB_DATABASE` and should point only to a disposable test database.
+
+## Firebase Authentication setup
+
+1. Create or select the Firebase project and enable **Authentication → Sign-in method → Email/Password** and **Google**.
+2. Add the local host (for example `localhost`) and `agentic-research-assistant-khaki.vercel.app` under **Authentication → Settings → Authorized domains**. Add any custom frontend domain there too.
+3. Create a Firebase Web App and copy its six client configuration values into local `frontend/.env.local` and Vercel's environment settings. Set the backend `ARBOR_FIREBASE_PROJECT_ID` to the same Firebase project ID.
+4. Restart Vite after changing local variables. Redeploy the frontend after changing Vercel environment variables, since Vite embeds them during build.
+
+The browser obtains a Firebase ID token and sends it as a bearer token. The backend verifies its signature and project claims using Google's public signing keys, then scopes session reads and writes to the verified Firebase UID. The API does not accept a client-supplied owner ID.
+
+## MongoDB Atlas and session persistence
+
+Create a database user with access limited to Arbor's database, set `ARBOR_MONGODB_URI` and `ARBOR_MONGODB_DATABASE` in Render, and allow network access from the Render service in Atlas. Use the platform's current outbound networking guidance when restricting Atlas IP access. Do not put Atlas credentials in Vercel or frontend variables.
+
+Each research session is a MongoDB document that includes its Firebase owner UID, request, status, source/evidence records, findings, tree, citations, and expansion history. Research list/get/update/delete operations are ownership-scoped. Existing recovered sessions are stored in MongoDB; they are not browser `localStorage` data and are not lost when the frontend is redeployed. The one-time claim described above attaches eligible legacy records to the configured Google account.
+
+Chroma is a separate evidence vector index used during synthesis and branch expansion. Its data is not the session history. On deployments without a persistent disk, Chroma data may be lost on service replacement or restart; sessions remain in MongoDB, and the vector index must then be rebuilt or evidence fetched again.
+
+## Deployment
+
+The deployed frontend and backend are:
+
+- Vercel: [https://agentic-research-assistant-khaki.vercel.app/](https://agentic-research-assistant-khaki.vercel.app/)
+- Render: [https://agentic-research-assistant-8lqj.onrender.com](https://agentic-research-assistant-8lqj.onrender.com)
+
+### Vercel frontend
+
+Configure the project root as `frontend`, use the package's Vite build (`npm run build`) and output directory `dist`. Add `VITE_API_BASE_URL=https://agentic-research-assistant-8lqj.onrender.com` plus the six `VITE_FIREBASE_*` values, then deploy. The repository contains no checked-in Vercel project configuration, so confirm these settings in the Vercel project.
+
+### Render backend
+
+Configure a Python 3.12 web service rooted at the repository with build command `python -m pip install -r backend/requirements.txt` and start command `uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port $PORT`. Add the backend variables above, including Firebase, MongoDB, model, and Voyage settings; add `TAVILY_API_KEY` if desired. Configure a persistent disk mounted at a path used by `CHROMA_PATH` if the vector cache should survive service replacement. The repository does not include a Render blueprint, so service settings and disk must be verified in Render.
+
+### Production origin and CORS
+
+The current FastAPI app does not install CORS middleware, and the frontend Vite proxy exists only for local development. A browser request from the Vercel origin to the Render origin needs a production CORS policy that permits `https://agentic-research-assistant-khaki.vercel.app` and the required methods/headers (including `Authorization` and `Content-Type`) and handles preflight requests. No CORS environment variable or Render setting is defined in this repository. Configure and verify the policy in the deployed request path before relying on cross-origin browser API calls; do not use a wildcard origin with credentials.
+
+## Troubleshooting
+
+| Symptom | Checks |
+|---|---|
+| Sign-in reports an unauthorized domain | Add the exact browser hostname to Firebase Authentication's authorized domains. |
+| Authentication is not configured | Confirm all required `VITE_FIREBASE_*` values locally or in Vercel, and rebuild/restart the frontend. |
+| API returns 401 | Sign in again; confirm the frontend Firebase project matches backend `ARBOR_FIREBASE_PROJECT_ID`. |
+| Browser reports a CORS or preflight error | Verify the production CORS policy permits the Vercel origin, `Authorization`, `Content-Type`, and API methods. The source app currently has no CORS middleware. |
+| `/health` works but `/ready` or research returns 503 | Check `ARBOR_MONGODB_URI`, database name, Atlas network access, and service logs. `/health` does not check MongoDB. |
+| Research says model or embedding configuration is missing | Set `ARBOR_LLM_MODEL`, `ARBOR_LLM_API_KEY`, and `ARBOR_EMBEDDING_API_KEY` in the backend environment, then restart/redeploy. |
+| Search returns few or no sources | Configure `TAVILY_API_KEY`; the DuckDuckGo instant-answer fallback can return sparse results, and some pages block fetching. |
+| A branch expansion cannot find enough previous evidence | Ensure the session has indexed sources and that Chroma's configured directory is persistent; otherwise expansion may need a fresh web search. |
+| Legacy sessions do not appear | Sign in with the verified Google account matching the configured email and check the MongoDB migration marker and cutoff. Once claimed, session ownership is tied to the recorded UID. |
+
+## Security notes
+
+- Never commit `.env`, `.env.local`, API keys, access tokens, MongoDB passwords, or Firebase service-account credentials.
+- Treat Firebase web config as public client configuration, but protect provider keys and MongoDB credentials as secrets.
+- Use separate, least-privilege credentials for production and local/test environments.
+- Avoid broad Atlas network exposure; allow the Render service according to the hosting platform's networking configuration.
+
+## Known limitations and planned work
+
+Implemented limitations: the knowledge tree is one level deep; aspects influence the retrieval query but are not separate synthesis instructions; depth, domain/source selection, and date filtering are unsupported; cancellation is cooperative and does not interrupt an in-flight provider call; research coordination is process-local; and expansion is synchronous without SSE progress. Chroma and MongoDB changes are not one transaction.
+
+Potential improvements, not currently implemented, include deeper organization, supported source/date/depth controls, multi-worker job coordination, streaming branch expansion, and an automated CORS configuration for the deployed frontend origin. The repository contains evaluation notes in [docs/evaluation.md](docs/evaluation.md); automated tests use provider fakes and do not prove live provider quality or production scale.
