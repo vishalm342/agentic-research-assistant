@@ -131,7 +131,7 @@ async def test_research_returns_validated_result(monkeypatch):
         response = await client.post("/api/research", json={"topic": "a real topic"})
     assert response.status_code == 200
     assert response.json()["tree"]["root"]["node_id"] == "root"
-    stored_rows = await repository.list(limit=10, offset=0)
+    stored_rows = await repository.list(limit=10, offset=0, owner_uid="test-user")
     assert len(stored_rows) == 1
     assert stored_rows[0].status == "completed"
     assert stored_rows[0].research_metadata["provider_used"] == "tavily"
@@ -141,7 +141,9 @@ async def test_research_returns_validated_result(monkeypatch):
 async def test_session_get_and_list_endpoints(monkeypatch):
     repository = InMemorySessionRepository()
     await repository.create(
-        ResearchSession(session_id="run-1", request={"topic": "stored topic"})
+        ResearchSession(
+            session_id="run-1", owner_uid="test-user", request={"topic": "stored topic"}
+        )
     )
     monkeypatch.setattr(research_route, "get_repository", lambda: repository)
     transport = httpx.ASGITransport(app=app)
@@ -195,7 +197,7 @@ async def test_research_stream_orders_events_and_persists_final_tree(monkeypatch
     payloads = _event_payloads(response.text)
     assert all(set(payload) == {"event_type", "data"} for payload in payloads)
     assert payloads[-1]["data"]["result_ref"].startswith("/api/research/")
-    stored = (await repository.list(limit=10, offset=0))[0]
+    stored = (await repository.list(limit=10, offset=0, owner_uid="test-user"))[0]
     assert stored.status == "completed"
     assert stored.tree == tree
     assert payloads[4]["data"]["tree"]["root"]["node_id"] == "root"
@@ -222,7 +224,7 @@ async def test_research_stream_failure_is_safe_and_persists_failed_session(monke
     assert response.status_code == 200
     assert _event_names(response.text) == ["session_started", "failed"]
     assert "provider secret" not in response.text
-    stored = (await repository.list(limit=10, offset=0))[0]
+    stored = (await repository.list(limit=10, offset=0, owner_uid="test-user"))[0]
     assert stored.status == "failed"
     assert stored.errors == ["Research workflow failed"]
 

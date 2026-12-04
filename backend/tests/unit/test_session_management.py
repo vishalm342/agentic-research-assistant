@@ -14,6 +14,7 @@ from app.persistence.repository import INTERRUPTED_ERROR, InMemorySessionReposit
 def session(session_id: str, status: str = "completed") -> ResearchSession:
     return ResearchSession(
         session_id=session_id,
+        owner_uid="test-user",
         request=ResearchRequest(topic=f"topic {session_id}"),
         status=status,
     )
@@ -130,7 +131,7 @@ async def test_stream_stops_at_next_node_when_cancelled(monkeypatch):
     ]
     assert events[-1] == "cancelled"
     assert "completed" not in events and "tree_update" not in events
-    stored = (await repository.list(limit=5, offset=0))[0]
+    stored = (await repository.list(limit=5, offset=0, owner_uid="test-user"))[0]
     assert stored.status != "completed"
     assert stored.session_id not in research_route._active_runs
 

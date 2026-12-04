@@ -138,6 +138,25 @@ def _apply_success(
     return updated
 
 
+def ensure_session_indexed(index, session: ResearchSession) -> None:
+    """Rebuild a session's vectors from its saved passages if none exist.
+
+    The vector store can be empty for a session (an ephemeral disk after a
+    redeploy, or vectors only in a collection for an older embedding model).
+    The passages saved in MongoDB are re-embedded with the index's current
+    model; no research is rerun. Indexes without ``has_run`` are left alone.
+    """
+    has_run = getattr(index, "has_run", None)
+    if has_run is None or not session.evidence or has_run(session.session_id):
+        return
+    logger.warning(
+        "Rebuilding %d indexed passage(s) for session %s from saved evidence",
+        len(session.evidence),
+        session.session_id,
+    )
+    index.upsert(session.evidence)
+
+
 async def _restore(repository: SessionRepository, session: ResearchSession) -> None:
     """Persist the previous valid session; at minimum, release the lock."""
     try:
@@ -217,6 +236,7 @@ async def expand_branch(
             {item.source_id for item in session.evidence},
         )
         retriever, model, index = dependencies()
+        await asyncio.to_thread(ensure_session_indexed, index, session)
         state = await asyncio.to_thread(
             run_branch_expansion,
             focused,

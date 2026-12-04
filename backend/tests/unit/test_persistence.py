@@ -14,6 +14,7 @@ from app.persistence.repository import (
 def session(session_id: str) -> ResearchSession:
     return ResearchSession(
         session_id=session_id,
+        owner_uid="test-user",
         request=ResearchRequest(topic=f"topic for {session_id}"),
     )
 
@@ -50,5 +51,5 @@ async def test_session_listing_is_recent_first_and_bounded_by_offset():
     second.updated_at = first.updated_at + timedelta(seconds=1)
     await repository.create(first)
     await repository.create(second)
-    rows = await repository.list(limit=1, offset=1)
+    rows = await repository.list(limit=1, offset=1, owner_uid="test-user")
     assert [row.session_id for row in rows] == ["run-1"]

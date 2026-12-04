@@ -231,6 +231,14 @@ class ChromaEvidenceIndex:
         except Exception as exc:
             raise EvidenceIndexError(f"Could not query Chroma: {exc}") from exc
 
+    def has_run(self, run_id: str) -> bool:
+        """Whether any chunk of this run is indexed in this collection."""
+        try:
+            found = self.collection.get(where={"run_id": run_id}, limit=1, include=[])
+        except Exception as exc:
+            raise EvidenceIndexError(f"Could not query Chroma: {exc}") from exc
+        return bool(found.get("ids"))
+
     @staticmethod
     def _metadata(chunk: EvidenceChunk) -> dict[str, str | int]:
         metadata: dict[str, str | int] = {
@@ -279,6 +287,9 @@ class InMemoryEvidenceIndex(ChromaEvidenceIndex):
                 chunk,
                 validate_vector(vector, dimensions),
             )
+
+    def has_run(self, run_id: str) -> bool:
+        return any(chunk.run_id == run_id for chunk, _ in self._rows.values())
 
     def query(self, query: str, run_id: str, limit: int = 8) -> list[EvidenceChunk]:
         query_vector = validate_vector(
