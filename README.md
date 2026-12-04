@@ -27,8 +27,8 @@ No screenshot asset is currently included in the repository. Add a screenshot un
 - MongoDB persistence for sessions, ownership, research results, lifecycle state, and expansion records. Session history is account-specific and survives frontend redeploys.
 - Synchronous selected-branch expansion that reuses indexed evidence where possible, preserves unrelated branches, and records expansion outcomes.
 - One-time claiming of eligible pre-authentication sessions by the configured verified Google account.
-
-The Organizer currently produces a root with finding-backed child nodes; it does not generate a multi-level taxonomy. Depth, domain/source preferences, and date ranges are not supported. See [docs/architecture.md](docs/architecture.md) for implementation and limitations.
+  
+The Organizer currently produces a root with finding-backed child nodes; it does not generate a multi-level taxonomy. Research supports shallow, medium, and deep modes, domain restrictions, date ranges, and best-effort source preferences. See [docs/architecture.md](docs/architecture.md) for implementation and limitations.
 
 ## How a research session works
 
@@ -156,6 +156,7 @@ These Firebase web configuration values are public client identifiers, not Admin
 | `TAVILY_API_KEY` | Optional Tavily search key. If unavailable or search returns no hits, the adapter tries DuckDuckGo. |
 | `CHROMA_PATH` | Persistent Chroma directory; defaults to `./.data/chroma`. Hosted persistence depends on the Render disk configuration. |
 | `CHROMA_COLLECTION` | Base collection name; defaults to `arbor_evidence`. The active collection is versioned by provider/model/dimensions. |
+| `ARBOR_CORS_ORIGINS` | Optional comma-separated browser origins allowed to call the API; defaults to `https://agentic-research-assistant-khaki.vercel.app`. |
 
 The backend also accepts these compatibility aliases for selected settings: `MONGODB_URI`, `MONGODB_DATABASE`, `LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY`, `ARBOR_TAVILY_API_KEY`, `VOYAGE_API_KEY`, `EMBEDDING_TIMEOUT_SECONDS`, `EMBEDDING_BATCH_SIZE`, `MAX_CHUNKS_PER_SOURCE`, and `FIREBASE_PROJECT_ID`. Prefer the canonical names in the table above. `ARBOR_EMBEDDING_PROVIDER`, `ARBOR_EMBEDDING_MODEL`, and `ARBOR_EMBEDDING_DIMENSIONS` have no alternate names.
 
@@ -196,7 +197,7 @@ The deployed frontend and backend are:
 
 ### Vercel frontend
 
-Configure the project root as `frontend`, use the package's Vite build (`npm run build`) and output directory `dist`. Add `VITE_API_BASE_URL=https://agentic-research-assistant-8lqj.onrender.com` plus the six `VITE_FIREBASE_*` values, then deploy. The repository contains no checked-in Vercel project configuration, so confirm these settings in the Vercel project.
+Configure the project root as `frontend`, use the package's Vite build (`npm run build`) and output directory `dist`. Add `VITE_API_BASE_URL=https://agentic-research-assistant-8lqj.onrender.com` (check the spelling exactly) plus the six `VITE_FIREBASE_*` values, then deploy. The checked-in `frontend/vercel.json` rewrites all routes to `index.html` so that client-side routes load directly.
 
 ### Render backend
 
@@ -204,16 +205,18 @@ Configure a Python 3.12 web service rooted at the repository with build command 
 
 ### Production origin and CORS
 
-The current FastAPI app does not install CORS middleware, and the frontend Vite proxy exists only for local development. A browser request from the Vercel origin to the Render origin needs a production CORS policy that permits `https://agentic-research-assistant-khaki.vercel.app` and the required methods/headers (including `Authorization` and `Content-Type`) and handles preflight requests. No CORS environment variable or Render setting is defined in this repository. Configure and verify the policy in the deployed request path before relying on cross-origin browser API calls; do not use a wildcard origin with credentials.
+FastAPI installs CORS middleware that allows the origins listed in `ARBOR_CORS_ORIGINS` (default: the Vercel URL above), the `GET`, `POST`, `PATCH`, and `DELETE` methods, and the `Authorization` and `Content-Type` headers. Credentialed CORS is not enabled because authentication uses bearer tokens. Set `ARBOR_CORS_ORIGINS` in Render to allow a different or additional frontend domain.
 
 ## Troubleshooting
 
 | Symptom | Checks |
 |---|---|
 | Sign-in reports an unauthorized domain | Add the exact browser hostname to Firebase Authentication's authorized domains. |
-| Authentication is not configured | Confirm all required `VITE_FIREBASE_*` values locally or in Vercel, and rebuild/restart the frontend. |
+| Authentication is not configured on the server | Set `ARBOR_FIREBASE_PROJECT_ID` in Render and redeploy the backend. |
+| Authentication is not configured (sign-in page) | Confirm the `VITE_FIREBASE_*` values locally or in Vercel, and rebuild/restart the frontend. |
 | API returns 401 | Sign in again; confirm the frontend Firebase project matches backend `ARBOR_FIREBASE_PROJECT_ID`. |
-| Browser reports a CORS or preflight error | Verify the production CORS policy permits the Vercel origin, `Authorization`, `Content-Type`, and API methods. The source app currently has no CORS middleware. |
+| Browser reports a CORS or preflight error | Confirm the exact frontend origin is included in `ARBOR_CORS_ORIGINS`. |
+| Research returns 405 or sessions fail with a JSON parse error | Confirm `VITE_API_BASE_URL` is spelled correctly in Vercel, then redeploy the frontend. |
 | `/health` works but `/ready` or research returns 503 | Check `ARBOR_MONGODB_URI`, database name, Atlas network access, and service logs. `/health` does not check MongoDB. |
 | Research says model or embedding configuration is missing | Set `ARBOR_LLM_MODEL`, `ARBOR_LLM_API_KEY`, and `ARBOR_EMBEDDING_API_KEY` in the backend environment, then restart/redeploy. |
 | Search returns few or no sources | Configure `TAVILY_API_KEY`; the DuckDuckGo instant-answer fallback can return sparse results, and some pages block fetching. |
@@ -229,6 +232,6 @@ The current FastAPI app does not install CORS middleware, and the frontend Vite 
 
 ## Known limitations and planned work
 
-Implemented limitations: the knowledge tree is one level deep; aspects influence the retrieval query but are not separate synthesis instructions; depth, domain/source selection, and date filtering are unsupported; cancellation is cooperative and does not interrupt an in-flight provider call; research coordination is process-local; and expansion is synchronous without SSE progress. Chroma and MongoDB changes are not one transaction.
+Implemented limitations: the knowledge tree is one level deep; source preferences only affect the search query and result ranking and are not verified; date filtering drops results without a known publication date; cancellation is cooperative and does not interrupt an in-flight provider call; research coordination is process-local; and expansion is synchronous without SSE progress. Chroma and MongoDB changes are not one transaction.
 
-Potential improvements, not currently implemented, include deeper organization, supported source/date/depth controls, multi-worker job coordination, streaming branch expansion, and an automated CORS configuration for the deployed frontend origin. The repository contains evaluation notes in [docs/evaluation.md](docs/evaluation.md); automated tests use provider fakes and do not prove live provider quality or production scale.
+Potential improvements, not currently implemented, include deeper organization, verified source-type filtering, multi-worker job coordination, and streaming branch expansion. The repository contains evaluation notes in [docs/evaluation.md](docs/evaluation.md); automated tests use provider fakes and do not prove live provider quality or production scale.
