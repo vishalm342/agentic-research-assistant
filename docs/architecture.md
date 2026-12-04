@@ -15,7 +15,7 @@ model calls, evidence indexing, streaming, persistence, and branch expansion.
 |---|---|
 | Topic | Used as the search query, Chroma query, and model topic. |
 | Aspects | Appended to the retrieval query. They are not separately passed as synthesis instructions. |
-| Depth | Only `medium` is accepted. The UI disables the depth selector and API requests for `shallow` or `deep` are rejected. The workflow does not vary effort by depth. |
+| Depth | Supports shallow, medium, and deep research modes. The selected depth is passed through the research request and used to control the research workflow's effort and scope. |
 | Preferred domains | UI disabled and labeled unsupported. Non-empty API values are rejected. Search providers do not apply this preference. |
 | Preferred sources | UI disabled and labeled unsupported. Non-empty API values are rejected. The providers do not filter by publication or source type. |
 | Start/end date | UI disabled and labeled unsupported. Any non-empty API date value is rejected. Search results do not provide reliable date filtering in this adapter. |
