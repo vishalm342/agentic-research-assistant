@@ -1,10 +1,46 @@
-import { MoreHorizontal, Pencil, Plus, RefreshCw, Search, Square, Trash2, X } from 'lucide-react'
+import { LogOut, MoreHorizontal, Pencil, Plus, RefreshCw, Search, Square, Trash2, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { ResearchSession, SessionStatus } from '../api/types'
+import { signOut, useAuth } from '../auth/AuthContext'
+import { ROUTES } from '../landing/routes'
 import { relativeTime } from '../lib/format'
 import { sessionTitle, statusLabel } from '../lib/status'
 import { useWorkspace } from '../state/workspace'
 import { BrandMark, Spinner } from './ui'
+
+function AccountRow() {
+  const { user } = useAuth()
+  const [busy, setBusy] = useState(false)
+  if (!user) return null
+  const name = user.displayName || user.email || 'Signed in'
+  return (
+    <div className="sidebar-account">
+      <span className="account-avatar" aria-hidden>
+        {name.slice(0, 1).toUpperCase()}
+      </span>
+      <span className="account-name" title={user.email ?? undefined}>
+        {name}
+      </span>
+      <button
+        className="icon-btn icon-btn-sm"
+        onClick={async () => {
+          setBusy(true)
+          try {
+            await signOut()
+            window.location.assign(ROUTES.home)
+          } catch {
+            setBusy(false)
+          }
+        }}
+        disabled={busy}
+        aria-label="Sign out"
+        title="Sign out"
+      >
+        {busy ? <Spinner small /> : <LogOut size={14} />}
+      </button>
+    </div>
+  )
+}
 
 type Mode = 'idle' | 'menu' | 'rename' | 'confirm-delete'
 
@@ -280,6 +316,7 @@ export function Sidebar({ onNavigate, onClose }: { onNavigate: () => void; onClo
         </ul>
       )}
 
+      <AccountRow />
       <div className="sidebar-foot">
         <span className="backend-state" title="GET /ready (MongoDB persistence)">
           <span

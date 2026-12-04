@@ -633,6 +633,35 @@ svg.spin {
   font-size: 11.5px;
   color: var(--text-3);
 }
+.sidebar-account {
+  border-top: 1px solid var(--divider);
+  padding: 8px 10px 8px 14px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+.account-avatar {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid rgba(62, 207, 154, 0.3);
+}
+.account-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .backend-state {
   display: inline-flex;
   align-items: center;
