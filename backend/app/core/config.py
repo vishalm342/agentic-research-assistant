@@ -83,6 +83,11 @@ class Settings(BaseSettings):
             "ARBOR_MAX_CHUNKS_PER_SOURCE", "MAX_CHUNKS_PER_SOURCE"
         ),
     )
+    # Comma-separated browser origins allowed to call the API cross-origin.
+    cors_origins: str = Field(
+        default="https://agentic-research-assistant-khaki.vercel.app",
+        validation_alias=AliasChoices("ARBOR_CORS_ORIGINS"),
+    )
     # Firebase project whose ID tokens the API accepts (public identifier).
     firebase_project_id: str | None = Field(
         default=None,

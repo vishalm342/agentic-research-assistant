@@ -2,8 +2,7 @@
 import react from '@vitejs/plugin-react'
 import { defineConfig, loadEnv } from 'vite'
 
-// The backend has no CORS middleware; in development Vite proxies the API so
-// the browser talks to a single origin. Override the target with
+// In development Vite proxies the API so the browser talks to a single origin. Override the target with
 // ARBOR_API_TARGET (defaults to the documented uvicorn address).
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '')
